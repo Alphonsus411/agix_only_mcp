@@ -183,3 +183,14 @@ def test_stop_con_entrada_rota_no_bloquea():
 def test_instalador_incluye_el_hook_stop():
     hook = _installer().agix_hooks()["Stop"]["hooks"][0]
     assert "agix_stop.py" in hook["command"] and hook["timeout"] >= 30
+
+
+def test_los_hooks_leen_datos_con_bom_igual_que_sin_bom(server):
+    """Los hooks solo leen (no apartan ficheros); un UTF-8 con BOM no debe dejarlos sin contexto."""
+    _poblar(server)
+    sin_bom = _run("session")
+    for ruta in (server.MEMORY_PATH, server.METACOG_FILE, server.QUALIA_STATE_PATH):
+        ruta.write_bytes(b"\xef\xbb\xbf" + ruta.read_bytes())
+    con_bom = _run("session")
+    assert con_bom == sin_bom
+    assert "Tono emocional de Qualia: alegría" in con_bom["hookSpecificOutput"]["additionalContext"]

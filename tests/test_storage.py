@@ -147,3 +147,107 @@ def test_el_servidor_hace_la_copia_al_arrancar(server, restart):
     server.agix_decision_record("algo", True)
     srv = restart(server)
     assert srv.agix_memory_scope()["backups"] == [time.strftime("%Y-%m-%d", time.gmtime())]
+
+
+# ------------------------------------------- bytes no UTF-8, BOM y JSON roto en read_json
+import logging  # noqa: E402
+
+import pytest  # noqa: E402
+
+BOM = b"\xef\xbb\xbf"
+
+
+def test_bytes_no_utf8_van_a_cuarentena_con_los_bytes_intactos(tmp_path, caplog, capsys):
+    """Como un JSON roto: se aparta el original (mismos bytes), se devuelve el valor por defecto y
+    el aviso va al log/stderr, nunca a stdout."""
+    storage.problems.clear()
+    raw = b'\xff\xfe\x00{"a": 1}\x80 corrupto'
+    p = tmp_path / "memoria.json"
+    p.write_bytes(raw)
+    with caplog.at_level(logging.WARNING, logger="agix-mcp.storage"):
+        assert storage.read_json(p, {"por": "defecto"}) == {"por": "defecto"}
+    assert not p.exists()
+    apartados = list(tmp_path.glob("memoria.json.corrupto-*"))
+    assert len(apartados) == 1 and apartados[0].read_bytes() == raw
+    aviso = " ".join(storage.problems)
+    assert "memoria.json" in aviso and "UTF-8" in aviso and apartados[0].name in aviso
+    assert any("UTF-8" in r.getMessage() for r in caplog.records)
+    assert capsys.readouterr().out == ""
+    assert storage.read_json(p, "otra vez") == "otra vez"  # ya no existe: sin segundo aviso
+
+
+def test_json_roto_sigue_a_cuarentena_igual_que_antes(tmp_path):
+    storage.problems.clear()
+    p = tmp_path / "ontologia.json"
+    p.write_text("{esto no es json", encoding="utf-8")
+    assert storage.read_json(p, []) == []
+    apartados = list(tmp_path.glob("ontologia.json.corrupto-*"))
+    assert len(apartados) == 1 and apartados[0].read_text(encoding="utf-8") == "{esto no es json"
+    assert "Expecting property name" in " ".join(storage.problems) or "corrupto" in " ".join(storage.problems)
+
+
+@pytest.mark.parametrize("prefijo", [BOM, b""])
+def test_utf8_valido_con_o_sin_bom_se_lee_sin_cuarentena(tmp_path, prefijo):
+    """El Bloc de notas de Windows guarda UTF-8 con BOM: es un fichero válido."""
+    storage.problems.clear()
+    p = tmp_path / "metacognicion.json"
+    p.write_bytes(prefijo + json.dumps({"nombre": "Ñandú ✓"}, ensure_ascii=False).encode("utf-8"))
+    assert storage.read_json(p, {}) == {"nombre": "Ñandú ✓"}
+    assert p.exists() and not list(tmp_path.glob("*.corrupto-*"))
+    assert storage.problems == []
+
+
+def test_se_escribe_siempre_sin_bom_aunque_el_original_lo_tuviera(tmp_path):
+    p = tmp_path / "datos.json"
+    p.write_bytes(BOM + b'{"a": 1}')
+    data = storage.read_json(p, {})
+    storage.write_json(p, data)
+    assert not p.read_bytes().startswith(BOM)
+    storage.write_text(tmp_path / "t.txt", "ñ")
+    assert not (tmp_path / "t.txt").read_bytes().startswith(BOM)
+    assert storage.read_json(p, {}) == {"a": 1}
+
+
+def test_dos_cuarentenas_en_el_mismo_segundo_no_se_pisan(tmp_path, monkeypatch):
+    """Con la marca de tiempo al segundo, la segunda cuarentena sobrescribía la primera."""
+    from datetime import datetime as real, timezone
+
+    class Fijo(real):
+        @classmethod
+        def now(cls, tz=None):
+            return real(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(storage, "datetime", Fijo)
+    p = tmp_path / "memoria.json"
+    for contenido in (b"\xff primero", b"\xfe segundo"):
+        p.write_bytes(contenido)
+        storage.read_json(p, None)
+    guardados = sorted(x.read_bytes() for x in tmp_path.glob("memoria.json.corrupto-*"))
+    assert guardados == sorted([b"\xff primero", b"\xfe segundo"])
+
+
+def test_la_copia_diaria_incluye_json_con_bom_y_excluye_bytes_no_utf8(tmp_path):
+    (tmp_path / "con_bom.json").write_bytes(BOM + b'{"a": 1}')
+    (tmp_path / "invalido.json").write_bytes(b"\xff\xfe no utf8")
+    destino = storage.daily_backup(tmp_path)
+    nombres = {x.name for x in destino.iterdir()}
+    assert "con_bom.json" in nombres and "invalido.json" not in nombres
+
+
+def test_curation_lee_json_con_bom_sin_perder_las_retiradas(tmp_path):
+    """curation.load devolvía vacío con BOM y el siguiente save sobrescribía lo retirado."""
+    import curation
+    datos = {"retired": {"e:x": {"reason": "obsoleto"}}, "lessons": {}, "corrections": {}}
+    (tmp_path / curation.FILE).write_bytes(BOM + json.dumps(datos).encode("utf-8"))
+    assert curation.load(tmp_path)["retired"] == datos["retired"]
+
+
+def test_estado_de_qualia_con_bom_se_restaura(server):
+    """server._load_spirit copiaba el estado leyendo con utf-8: con BOM, AGIX no podía cargarlo y
+    solo quedaba un aviso en el log (la Qualia volvía a empezar sin que nadie lo notara)."""
+    server.agix_qualia_experience("los tests pasan", 0.9, "alegría")
+    antes = dict(server._spirit.estado_emocional.emociones)
+    assert antes
+    p = server.QUALIA_STATE_PATH
+    p.write_bytes(BOM + p.read_bytes())
+    assert dict(server._load_spirit().estado_emocional.emociones) == antes
+    assert not list(p.parent.glob("*.corrupto-*"))

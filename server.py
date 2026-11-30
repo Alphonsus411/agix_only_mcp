@@ -578,7 +578,7 @@ def _load_spirit() -> QualiaSpirit:
     if storage.read_json(QUALIA_STATE_PATH) is not None:
         tmp = _qualia_tmp()
         try:
-            (DATA_DIR / tmp).write_text(QUALIA_STATE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+            (DATA_DIR / tmp).write_text(QUALIA_STATE_PATH.read_text(encoding="utf-8-sig"), encoding="utf-8")
             with _quiet():
                 sp.cargar_estado(tmp)
             _load_models(sp)

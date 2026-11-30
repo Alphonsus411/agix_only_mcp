@@ -56,7 +56,7 @@ def _json(name: str):
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))  # tolera BOM
     except Exception:
         return None
 
@@ -113,7 +113,7 @@ def _qualia_tone() -> tuple[str | None, dict]:
     # Qualia es global para todo el PC: se lee de su carpeta, no de la del proyecto.
     path = (QUALIA_DIR or DATA_DIR) / "qualia_estado.json"
     try:
-        state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        state = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     except Exception:
         state = {}
     for exp in state.get("experiencias", []):

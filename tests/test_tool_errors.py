@@ -1,5 +1,6 @@
 """Los errores de las herramientas llegan al cliente con isError y el motivo concreto."""
 import asyncio
+import json
 import logging
 import os
 
@@ -283,17 +284,46 @@ def test_valueerror_de_libreria_es_inesperado_y_deja_traceback(server, monkeypat
     assert any(x.exc_info and x.exc_info[1] is exc for x in caplog.records)
 
 
-def test_fichero_de_memoria_corrupto_es_inesperado_y_deja_traceback(server, caplog):
-    """Un memoria.json con bytes que no son UTF-8 hace fallar la lectura interna: no es culpa de
-    los argumentos del cliente, y el traceback queda en el log del servidor."""
-    server.MEMORY_PATH.write_bytes(b"\xff\xfe\x00{\x80 corrupto")
-    with caplog.at_level(logging.ERROR, logger="agix-mcp"):
+def test_bytes_no_utf8_en_la_memoria_se_apartan_y_no_dan_error_inesperado(server, caplog):
+    """Antes: UnicodeDecodeError fuera del try de read_json -> "Error inesperado" en cada llamada.
+    Ahora sigue el camino del JSON roto: cuarentena (bytes intactos), valor por defecto y aviso."""
+    storage = server.storage
+    storage.problems.clear()
+    raw = b"\xff\xfe\x00{\x80 corrupto"
+    server.MEMORY_PATH.write_bytes(raw)
+    with caplog.at_level(logging.WARNING, logger="agix-mcp.storage"):
         r = call(server, "agix_memory_recent", {"n": 1})
-    msg = _es_inesperado(r, "UnicodeDecodeError")
-    assert "argumentos" in msg                      # aclara que no es un fallo de sus argumentos
-    assert str(server.DATA_DIR) not in msg and str(server.MEMORY_PATH) not in msg  # sin rutas
-    rec = [x for x in caplog.records if x.exc_info]
-    assert rec and rec[0].exc_info[0] is UnicodeDecodeError
+    assert not r.is_error, text_of(r)
+    assert "inesperado" not in text_of(r)
+    apartados = list(server.DATA_DIR.glob("memoria.json.corrupto-*"))
+    assert len(apartados) == 1 and apartados[0].read_bytes() == raw
+    # el usuario se entera: motivo y nombre de la copia en storage_problems de agix_memory_scope
+    scope = json.loads(text_of(call(server, "agix_memory_scope", {})))
+    problemas = " ".join(scope["storage_problems"])
+    assert "memoria.json" in problemas and "UTF-8" in problemas and apartados[0].name in problemas
+    assert any(x.levelno == logging.WARNING for x in caplog.records)
+    # y la herramienta sigue funcionando con la memoria vacía, sin repetir el aviso
+    assert not call(server, "agix_memory_record", {"situation": "s", "decision": "d",
+                                                   "outcome": "o", "success": True}).is_error
+    assert len(" ".join(json.loads(text_of(call(server, "agix_memory_scope", {})))["storage_problems"])) == len(problemas)
+
+
+def test_memoria_utf8_con_bom_se_lee_sin_cuarentena_y_se_reescribe_sin_bom(server):
+    """El Bloc de notas deja UTF-8 con BOM: es un fichero válido, no debe apartarse."""
+    storage = server.storage
+    assert not call(server, "agix_memory_record", {"situation": "con ñ", "decision": "d",
+                                                   "outcome": "o", "success": True}).is_error
+    contenido = server.MEMORY_PATH.read_bytes()
+    assert not contenido.startswith(b"\xef\xbb\xbf")
+    storage.problems.clear()
+    server.MEMORY_PATH.write_bytes(b"\xef\xbb\xbf" + contenido)          # como lo dejaría el Bloc de notas
+    r = call(server, "agix_memory_recent", {"n": 5})
+    assert not r.is_error, text_of(r)
+    assert json.loads(text_of(r))["total"] == 1                              # se leyó el episodio
+    assert not list(server.DATA_DIR.glob("*.corrupto-*")) and storage.problems == []
+    assert not call(server, "agix_memory_record", {"situation": "otro", "decision": "d",
+                                                   "outcome": "o", "success": True}).is_error
+    assert not server.MEMORY_PATH.read_bytes().startswith(b"\xef\xbb\xbf")  # siempre sin BOM
 
 
 def test_json_mal_formado_se_aparta_y_el_servidor_sigue(server):
