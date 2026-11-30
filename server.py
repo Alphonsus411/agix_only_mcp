@@ -70,6 +70,7 @@ with contextlib.redirect_stdout(sys.stderr):
     import numpy as np
     from agix.memory import EpisodicMemory, GestorDeMemoria  # noqa: F401
     from agix.autonarrative import AutonarrativeCore, Experience
+    from agix.autonarrative.autonarrative_core import SelfModel as _NarrativeSelfModel
     from agix.memory.symbolic import Ontology
     from agix.reasoning.logic_core import Fact
     from agix.evaluation.formal.verifier import verify as agix_verify
@@ -338,10 +339,86 @@ _narrative.conn = _sqlite3.connect(str(NARRATIVE_DB), check_same_thread=False)
 _narrative_lock = _threading.Lock()
 
 
+class _CorruptText:
+    """Marcador de un TEXT de SQLite que no es UTF-8 válido (sqlite3 lanzaría al leer la fila)."""
+
+
+_CORRUPT = _CorruptText()
+
+
+def _lenient_text(raw: bytes):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return _CORRUPT
+
+
+_narrative.conn.text_factory = _lenient_text  # solo afecta a las lecturas de esta conexión
+
+
+def _narrative_problem(row_id: int, why: str) -> None:
+    """Avisa de un registro corrupto: tabla, id y motivo, nunca el contenido."""
+    storage.report_problem(f"autonarrativa.db, tabla experiences, registro id={row_id} "
+                           f"({curation.narrative_id(row_id)}): {why}. Se omite; el registro "
+                           "sigue intacto en la base de datos.")
+
+
+def _narrative_rows(*, meta: bool = True, embedding_dim: int | None = None):
+    """Registros legibles de la autonarrativa y cuántos se omitieron por corruptos.
+
+    Devuelve ([(id, texto, metadatos | None, embedding | None)], omitidos). Un registro corrupto
+    (texto o metadatos que no se pueden leer, metadatos que no son un objeto o con una forma que el
+    modelo no admite, embedding inválido) se omite con un aviso y NO se modifica ni se borra de la
+    base de datos. Quien llama sostiene _narrative_lock si hay otras sesiones activas."""
+    columnas = "id, text" + (", metadata" if meta else "") + (", embedding" if embedding_dim else "")
+    rows, omitidos = [], 0
+    for row_id, text, *resto in _narrative.conn.execute(f"SELECT {columnas} FROM experiences ORDER BY id"):
+        raw_meta = resto.pop(0) if meta else None
+        blob = resto.pop(0) if embedding_dim else None
+        data = emb = None
+        why = None
+        if text is _CORRUPT:
+            why = "el texto no es UTF-8 válido"
+        elif meta:
+            if raw_meta is _CORRUPT:
+                why = "los metadatos no son UTF-8 válido"
+            elif raw_meta is None:
+                why = "los metadatos están vacíos (NULL)"
+            else:
+                try:
+                    data = json.loads(raw_meta)
+                except (TypeError, ValueError) as exc:
+                    detalle = exc.msg if isinstance(exc, json.JSONDecodeError) else type(exc).__name__
+                    why = f"los metadatos no son JSON válido ({detalle})"
+                else:
+                    if not isinstance(data, dict):
+                        why = f"los metadatos no son un objeto JSON (son de tipo {type(data).__name__})"
+                    else:
+                        try:  # en un modelo desechable: así uno con forma rara no deja el real a medias
+                            _NarrativeSelfModel().update_self_model(Experience(text, data))
+                        except Exception as exc:
+                            why = f"los metadatos no tienen la forma esperada ({type(exc).__name__})"
+        if why is None and embedding_dim:
+            if not isinstance(blob, (bytes, bytearray)):
+                why = "el embedding no es binario"
+            elif len(blob) != 4 * embedding_dim:
+                why = f"el embedding tiene {len(blob)} bytes (se esperaban {4 * embedding_dim})"
+            else:
+                emb = np.frombuffer(bytes(blob), dtype=np.float32)
+        if why:
+            _narrative_problem(row_id, why)
+            omitidos += 1
+            continue
+        rows.append((row_id, text, data, emb))
+    return rows, omitidos
+
+
 def _replay_narrative_self_model() -> None:
-    """AGIX no persiste el SelfModel: se reconstruye a partir de la base de datos."""
-    for _text, meta in _narrative.conn.execute("SELECT text, metadata FROM experiences ORDER BY id"):
-        _narrative.self_model.update_self_model(Experience(_text, json.loads(meta)))
+    """AGIX no persiste el SelfModel: se reconstruye a partir de la base de datos. Un registro
+    corrupto se omite (con aviso); el resto, y las puntuaciones guardadas, se cargan igual."""
+    rows, _ = _narrative_rows()
+    for _id, text, data, _emb in rows:
+        _narrative.self_model.update_self_model(Experience(text, data))
     scores = storage.read_json(NARRATIVE_SCORES)
     if isinstance(scores, dict):
         _narrative.self_model.planning_score = scores.get("planning_score", 0.5)
@@ -1170,18 +1247,18 @@ def agix_narrative_query(query: str, top: int = 5, filters: dict | None = None) 
 
     Puntuación: 0.6 coincidencia de palabras (sin tildes, también en valores/metas/afectos)
     + 0.4 similitud del embedding de AGIX. filters: igualdad exacta sobre metadata.
+    Un registro corrupto se omite (campo skipped_corrupt) y se avisa en agix_memory_scope, en
+    storage_problems; no se borra ni se modifica.
     """
     q_emb = _narrative._embed(query)
     with _narrative_lock:
-        rows = _narrative.conn.execute("SELECT id, text, metadata, embedding FROM experiences").fetchall()
+        rows, omitidos = _narrative_rows(embedding_dim=len(q_emb))
     scored = []
-    for exp_id, text, meta_json, emb_blob in rows:
+    for exp_id, text, meta, emb in rows:
         if curation.is_retired(_cur, curation.narrative_id(exp_id)):
             continue
-        meta = json.loads(meta_json)
         if filters and not all(meta.get(k) == v for k, v in filters.items()):
             continue
-        emb = np.frombuffer(emb_blob, dtype=np.float32)
         denom = float(np.linalg.norm(q_emb) * np.linalg.norm(emb))
         cos = float(np.dot(q_emb, emb)) / denom if denom else 0.0
         tags = " ".join(_as_list(meta.get("values")) + _as_list(meta.get("goals"))
@@ -1191,9 +1268,12 @@ def agix_narrative_query(query: str, top: int = 5, filters: dict | None = None) 
         overlap = len(q & t) / len(q) if q else 0.0
         scored.append((0.6 * overlap + 0.4 * cos, exp_id, text, meta))
     scored.sort(key=lambda x: x[0], reverse=True)
-    return {"query": query, "total": len(rows),
-            "results": [{"id": i, "entry_id": curation.narrative_id(i), "score": round(s, 3),
-                         "text": t, "metadata": m} for s, i, t, m in scored[:top]]}
+    out = {"query": query, "total": len(rows) + omitidos,
+           "results": [{"id": i, "entry_id": curation.narrative_id(i), "score": round(s, 3),
+                        "text": t, "metadata": m} for s, i, t, m in scored[:top]]}
+    if omitidos:  # registros corruptos omitidos (siguen en la base de datos; ver storage_problems)
+        out["skipped_corrupt"] = omitidos
+    return out
 
 
 def _ranked(counts: dict, top: int) -> list[dict]:
@@ -1663,8 +1743,8 @@ def _curable_entries() -> dict[str, dict]:
         out[did] = {"text": f"{e.get('accion') or ''}: {curation.lesson(_cur, did, res.get('leccion')) or ''}",
                     "success": bool(res.get("exito")), "timestamp": e.get("timestamp")}
     with _narrative_lock:
-        rows = _narrative.conn.execute("SELECT id, text FROM experiences ORDER BY id").fetchall()
-    for row_id, text in rows:
+        rows, _ = _narrative_rows(meta=False)  # aquí solo importan id y texto
+    for row_id, text, _meta, _emb in rows:
         out[curation.narrative_id(row_id)] = {"text": text, "success": None, "timestamp": row_id}
     return out
 
