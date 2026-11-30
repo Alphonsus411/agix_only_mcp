@@ -11,7 +11,11 @@ escribir borraba lo que habían registrado los demás. Aquí:
   <nombre>.corrupto-<fecha> con sus bytes intactos y lo anota en problems y en el log (stderr);
   nunca se sobrescribe un archivo ilegible. Un UTF-8 válido con BOM (Bloc de notas) se lee bien.
   Se escribe siempre UTF-8 sin BOM.
-- daily_backup(): copia diaria de los datos en backups/AAAA-MM-DD (se conservan 7).
+- daily_backup(): copia diaria de los datos en backups/AAAA-MM-DD (se conservan 7). Las bases
+  SQLite se copian con la API de backup de sqlite3 (coherente aunque estén en uso) y cada copia
+  se valida con PRAGMA quick_check.
+- recover_sqlite(): al arrancar, una base SQLite dañada se aparta (con sus -wal/-shm/-journal, sin
+  modificar los bytes) y se restaura la copia de seguridad más reciente que pase quick_check.
 
 Sin dependencias fuera de la biblioteca estándar.
 """
@@ -22,9 +26,11 @@ import logging
 import os
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -201,15 +207,202 @@ def mtime(path: Path) -> float | None:
         return None
 
 
+SQLITE_AUX = ("-wal", "-shm", "-journal")  # ficheros auxiliares que SQLite deja junto a la base
+
+
+def _is_sqlite_aux(p: Path) -> bool:
+    return any(p.name.endswith(".db" + suffix) for suffix in SQLITE_AUX)
+
+
+def _open_readable(path: Path, timeout: float):
+    """Abre la base para leerla. Devuelve (conexión, carpeta temporal | None).
+
+    En solo lectura SQLite no puede recuperar un -journal/-wal pendiente (daría "attempt to write a
+    readonly database"), así que si la base tiene ficheros auxiliares se trabaja sobre una copia en
+    una carpeta temporal, donde sí puede, sin tocar nunca los originales."""
+    path = Path(path)
+    aux = [Path(str(path) + s) for s in SQLITE_AUX if Path(str(path) + s).exists()]
+    if not aux:
+        return sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=timeout), None
+    scratch = Path(tempfile.mkdtemp(prefix="agix-check-"))
+    try:
+        for f in (path, *aux):
+            shutil.copy2(f, scratch / f.name)
+        return sqlite3.connect(str(scratch / path.name), timeout=timeout), scratch
+    except BaseException:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+
+
+def sqlite_problem(path: Path, timeout: float = 5.0) -> str | None:
+    """None si la base SQLite está bien (o no existe); si no, el motivo del daño.
+
+    Usa PRAGMA quick_check (con una copia de trabajo si hay -journal/-wal: ver _open_readable). Si
+    no se puede comprobar porque está bloqueada u ocupada, lanza StorageBusy: eso NO es un daño y
+    no debe llevar a apartarla."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    scratch = None
+    try:
+        con, scratch = _open_readable(path, timeout)
+        try:
+            rows = con.execute("PRAGMA quick_check").fetchall()
+        finally:
+            con.close()
+    except OSError as exc:
+        raise StorageBusy(f"no se pudo comprobar {path.name}: {exc.strerror or type(exc).__name__}") from exc
+    except sqlite3.OperationalError as exc:
+        raise StorageBusy(f"no se pudo comprobar {path.name}: {exc}") from exc
+    except sqlite3.DatabaseError as exc:
+        return f"no es una base de datos válida ({exc})"
+    finally:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+    if rows == [("ok",)]:
+        return None
+    first = " ".join(str(rows[0][0]).split())[:80] if rows else "sin resultado"
+    return f"quick_check detectó daños ({first}; {len(rows)} avisos)"
+
+
+def _backup_sqlite(src_path: Path, dst_path: Path) -> None:
+    """Copia coherente con la API de backup de sqlite3 (válida aunque la base esté en uso). La copia
+    queda en un único fichero: se pasa a journal_mode=DELETE para que no necesite -wal/-shm."""
+    src, scratch = _open_readable(Path(src_path), 5.0)
+    dst = sqlite3.connect(str(dst_path))
+    try:
+        src.backup(dst)
+        dst.execute("PRAGMA journal_mode=DELETE")
+    finally:
+        src.close()
+        dst.close()
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+@dataclass
+class SqliteRecovery:
+    """Resultado de comprobar la base al arrancar.
+
+    status: "ok" (sin cambios), "recuperada" (apartada y restaurada de una copia), "vacia" (apartada
+    y sin copia válida: empieza vacía), "bloqueada" (dañada pero no se pudo apartar: no se ha
+    tocado nada) o "sin_comprobar" (ocupada: no se pudo verificar, se usa tal cual)."""
+    status: str
+    reason: str = ""
+    quarantined: Path | None = None
+    restored_from: str | None = None
+
+
+def _quarantine_sqlite(path: Path) -> Path:
+    """Mueve la base y sus -wal/-shm/-journal a <nombre>.corrupto-<fecha>[-n][<sufijo>], con el mismo
+    nombre único para todos y sin modificar sus bytes. Si algo falla, deshace lo movido y lanza."""
+    path = Path(path)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+
+    def taken(target: Path) -> bool:
+        return target.exists() or any(Path(str(target) + s).exists() for s in SQLITE_AUX)
+
+    target = path.with_name(f"{path.name}.corrupto-{stamp}")
+    n = 1
+    while taken(target):
+        n += 1
+        target = path.with_name(f"{path.name}.corrupto-{stamp}-{n}")
+    moved: list[tuple[Path, Path]] = []
+    try:
+        os.replace(path, target)
+        moved.append((path, target))
+        for suffix in SQLITE_AUX:
+            aux = Path(str(path) + suffix)
+            if aux.exists():
+                dest = Path(str(target) + suffix)
+                os.replace(aux, dest)
+                moved.append((aux, dest))
+    except OSError:
+        for src, dst in reversed(moved):  # no dejar la base a medias
+            try:
+                os.replace(dst, src)
+            except OSError:
+                pass
+        raise
+    return target
+
+
+def _restore_latest_backup(path: Path) -> str | None:
+    """Restaura la copia más reciente que pase quick_check; devuelve su fecha o None."""
+    path = Path(path)
+    root = path.parent / BACKUP_DIR
+    if not root.is_dir():
+        return None
+    days = sorted((d for d in root.iterdir() if d.is_dir() and not d.name.endswith(".parcial")),
+                  key=lambda d: d.name, reverse=True)
+    for day in days:
+        copy = day / path.name
+        if not copy.is_file():
+            continue
+        tmp = path.with_name(path.name + ".restaurando.tmp")
+        try:
+            if sqlite_problem(copy) is not None:
+                continue
+            tmp.unlink(missing_ok=True)
+            _backup_sqlite(copy, tmp)
+            if sqlite_problem(tmp) is not None:
+                tmp.unlink(missing_ok=True)
+                continue
+            os.replace(tmp, path)
+        except (sqlite3.Error, OSError, StorageBusy):
+            tmp.unlink(missing_ok=True)
+            continue
+        return day.name
+    return None
+
+
+def recover_sqlite(path: Path) -> SqliteRecovery:
+    """Comprueba una base SQLite al arrancar; si está dañada la aparta y restaura la última copia
+    válida (o empieza vacía). Si no se puede mover (p. ej. otro proceso la tiene abierta en Windows)
+    no borra ni sobrescribe nada: devuelve "bloqueada". Siempre avisa en problems y en el log."""
+    path = Path(path)
+    try:
+        reason = sqlite_problem(path)
+    except StorageBusy as exc:
+        report_problem(f"{path.name}: no se pudo comprobar su integridad ({exc}); se usa tal cual.")
+        return SqliteRecovery("sin_comprobar", str(exc))
+    if reason is None:
+        return SqliteRecovery("ok")
+    try:
+        target = _quarantine_sqlite(path)
+    except OSError as exc:
+        why = exc.strerror or type(exc).__name__
+        text = (f"{path.name} está dañada ({reason}) y no se pudo apartar ({why}); no se ha borrado ni "
+                "modificado nada. Cierra los procesos que la usen y reinicia el servidor")
+        report_problem(text + ". Las herramientas que dependen de ella quedan desactivadas.")
+        return SqliteRecovery("bloqueada", text + ".")
+    apartada = (f"Se apartó sin modificarlo, con sus -wal/-shm si los había y sus bytes intactos: "
+                f"{target}.")
+    restored = _restore_latest_backup(path)
+    if restored:
+        report_problem(f"{path.name} estaba dañada ({reason}). {apartada} Se restauró la copia de "
+                       f"seguridad del {restored}; los datos posteriores a esa fecha solo están en "
+                       "la copia apartada.")
+        return SqliteRecovery("recuperada", reason, target, restored)
+    report_problem(f"{path.name} estaba dañada ({reason}). {apartada} No había ninguna copia de "
+                   "seguridad válida: se empieza con una base vacía y todos los datos anteriores solo "
+                   "están en la copia apartada.")
+    return SqliteRecovery("vacia", reason, target)
+
+
 def daily_backup(data_dir: Path, keep: int = BACKUP_KEEP) -> Path | None:
-    """Copia los datos en backups/AAAA-MM-DD si aún no hay copia de hoy; conserva `keep` días."""
+    """Copia los datos en backups/AAAA-MM-DD si aún no hay copia de hoy; conserva `keep` días.
+
+    Las bases SQLite se copian con la API de backup (los -wal/-shm/-journal no se copian aparte: la
+    copia ya es coherente) y se comprueban con quick_check antes y después: una base dañada, o una
+    copia que no pasa la comprobación, se omite con un aviso sin abortar el resto de la copia."""
     data_dir = Path(data_dir)
     root = data_dir / BACKUP_DIR
     today = root / datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if today.exists():
         return None
     files = [p for p in data_dir.iterdir() if p.is_file() and p.name != LOCK_FILE
-             and not p.name.endswith(".tmp") and ".corrupto-" not in p.name]
+             and not p.name.endswith(".tmp") and ".corrupto-" not in p.name and not _is_sqlite_aux(p)]
 
     def valid(p: Path) -> bool:  # una copia de un JSON roto no sirve: se queda fuera
         if p.suffix != ".json":
@@ -228,16 +421,28 @@ def daily_backup(data_dir: Path, keep: int = BACKUP_KEEP) -> Path | None:
     partial.mkdir(parents=True)
     try:
         for p in files:
-            if p.suffix == ".db":  # copia coherente de SQLite aunque esté abierta
-                src = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True)
-                dst = sqlite3.connect(partial / p.name)
+            if p.suffix == ".db":
+                dst = partial / p.name
                 try:
-                    src.backup(dst)
-                finally:
-                    src.close()
-                    dst.close()
+                    problem = sqlite_problem(p)
+                    if problem is not None:
+                        report_problem(f"No se copió {p.name} a la copia diaria: está dañada ({problem}).")
+                        continue
+                    _backup_sqlite(p, dst)
+                    problem = sqlite_problem(dst)
+                except (sqlite3.Error, StorageBusy, OSError) as exc:
+                    dst.unlink(missing_ok=True)
+                    report_problem(f"No se copió {p.name} a la copia diaria: {exc}.")
+                    continue
+                if problem is not None:
+                    dst.unlink(missing_ok=True)
+                    report_problem(f"La copia diaria de {p.name} no pasó quick_check ({problem}); "
+                                   "se descarta.")
             else:
                 shutil.copy2(p, partial / p.name)
+        if not any(partial.iterdir()):
+            shutil.rmtree(partial, ignore_errors=True)
+            return None
         os.replace(partial, today)
     except Exception as exc:
         problems.append(f"No se pudo hacer la copia de seguridad diaria: {exc}")
