@@ -148,8 +148,9 @@ def quarantine(path: Path, why: str) -> Path | None:
         problems.append(aviso)
         log.warning(aviso)
         return None
-    aviso = (f"{path.name} estaba corrupto ({why}); apartado como {target.name} en la misma "
-             "carpeta. Puedes recuperarlo de backups/.")
+    aviso = (f"{path.name} estaba corrupto ({why}). Se apartó sin modificarlo: la copia apartada "
+             f"es el original, con sus bytes intactos, y está en {target}. Alternativa: restaurar "
+             f"una copia anterior desde {path.parent / BACKUP_DIR}{os.sep}.")
     problems.append(aviso)
     log.warning(aviso)
     return target

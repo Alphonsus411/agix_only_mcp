@@ -170,8 +170,10 @@ def test_bytes_no_utf8_van_a_cuarentena_con_los_bytes_intactos(tmp_path, caplog,
     apartados = list(tmp_path.glob("memoria.json.corrupto-*"))
     assert len(apartados) == 1 and apartados[0].read_bytes() == raw
     aviso = " ".join(storage.problems)
-    assert "memoria.json" in aviso and "UTF-8" in aviso and apartados[0].name in aviso
-    assert any("UTF-8" in r.getMessage() for r in caplog.records)
+    assert "memoria.json" in aviso and "UTF-8" in aviso and str(apartados[0]) in aviso
+    assert "bytes intactos" in aviso and "original" in aviso      # la copia apartada es el original
+    assert "backups" in aviso and "restaurar" in aviso            # y la alternativa: copias de seguridad
+    assert any("UTF-8" in r.getMessage() and str(apartados[0]) in r.getMessage() for r in caplog.records)
     assert capsys.readouterr().out == ""
     assert storage.read_json(p, "otra vez") == "otra vez"  # ya no existe: sin segundo aviso
 

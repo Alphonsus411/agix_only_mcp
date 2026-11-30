@@ -211,3 +211,52 @@ def test_servidor_con_memoria_desactivada_no_toca_ninguna_memoria(server_in, tmp
     srv.agix_decision_record("desplegar", True, lesson="bien")
     assert not (tmp_path / "home").exists()
     assert "se pierde" in srv.INSTRUCTIONS
+
+
+# ------------------------------------------------ .agix.json con BOM y causas de fallo reales
+import codecs  # noqa: E402
+
+
+def _marcador(tmp_path, contenido: bytes):
+    project = tmp_path / "proyecto"
+    project.mkdir(parents=True, exist_ok=True)
+    (project / ".agix.json").write_bytes(contenido)
+    return project
+
+
+@pytest.mark.parametrize("memoria, name", [("global", "global"), ("mi-proyecto", "mi-proyecto")])
+def test_agix_json_utf8_con_bom_es_valido(tmp_path, memoria, name):
+    """El Bloc de notas de Windows lo guarda con BOM: no debe desactivar la memoria."""
+    texto = json.dumps({"memoria": memoria}).encode("utf-8")
+    scope = memory_scope.resolve(_marcador(tmp_path, codecs.BOM_UTF8 + texto), _env(tmp_path))
+    assert scope.name == name and scope.enabled and scope.problem is None
+
+
+@pytest.mark.parametrize("contenido, causa", [
+    (b"esto no es json", "no es un JSON válido: Expecting value (línea 1, columna 1)"),
+    (b'{"memoria": "x",}', "no es un JSON válido"),
+    (bytes([0xFF, 0xFE, 0x41, 0x80]), "no es texto UTF-8 válido"),
+    (b"[]", "debe ser un objeto JSON"),
+    (b'{"otra": 1}', 'le falta la clave "memoria"'),
+])
+def test_agix_json_invalido_dice_la_causa_real(tmp_path, contenido, causa):
+    scope = memory_scope.resolve(_marcador(tmp_path, contenido), _env(tmp_path))
+    assert not scope.enabled
+    assert causa in scope.problem
+    assert "no es un JSON con la clave" not in scope.problem  # el mensaje genérico antiguo
+
+
+def test_agix_json_que_no_se_puede_leer_dice_que_no_se_pudo_leer(tmp_path, monkeypatch):
+    """La lectura falla por otro motivo que el contenido (simulado: permisos denegados)."""
+    project = _marcador(tmp_path, b'{"memoria": "global"}')
+    real = Path.read_text
+
+    def sin_permiso(self, *args, **kwargs):
+        if self.name == ".agix.json":
+            raise PermissionError(13, "Permission denied")
+        return real(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", sin_permiso)
+    scope = memory_scope.resolve(project, _env(tmp_path))
+    assert not scope.enabled
+    assert "no se pudo leer" in scope.problem and "Permission denied" in scope.problem
+    assert "no es un JSON" not in scope.problem

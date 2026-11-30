@@ -300,7 +300,8 @@ def test_bytes_no_utf8_en_la_memoria_se_apartan_y_no_dan_error_inesperado(server
     # el usuario se entera: motivo y nombre de la copia en storage_problems de agix_memory_scope
     scope = json.loads(text_of(call(server, "agix_memory_scope", {})))
     problemas = " ".join(scope["storage_problems"])
-    assert "memoria.json" in problemas and "UTF-8" in problemas and apartados[0].name in problemas
+    assert "memoria.json" in problemas and "UTF-8" in problemas and str(apartados[0]) in problemas
+    assert "bytes intactos" in problemas and "backups" in problemas
     assert any(x.levelno == logging.WARNING for x in caplog.records)
     # y la herramienta sigue funcionando con la memoria vacía, sin repetir el aviso
     assert not call(server, "agix_memory_record", {"situation": "s", "decision": "d",

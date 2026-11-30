@@ -132,11 +132,25 @@ def resolve(start: str | Path | None = None, env: dict | None = None) -> Scope:
     def off(problem: str | None) -> Scope:
         return Scope("off", None, str(marker), marker, problem)
 
+    # utf-8-sig: el Bloc de notas de Windows guarda UTF-8 con BOM, que es un fichero válido.
     try:
-        config = json.loads(marker.read_text(encoding="utf-8"))
-        value = config["memoria"]
-    except (OSError, ValueError, TypeError, KeyError):
-        return off(f'{marker} no es un JSON con la clave "memoria"')
+        raw = marker.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        return off(f"{marker} no es texto UTF-8 válido ({exc.reason} en el byte {exc.start}); "
+                   "guárdalo como UTF-8")
+    except OSError as exc:
+        return off(f"no se pudo leer {marker}: {exc.strerror or type(exc).__name__}")
+    try:
+        config = json.loads(raw)
+    except ValueError as exc:
+        detail = (f"{exc.msg} (línea {exc.lineno}, columna {exc.colno})"
+                  if isinstance(exc, json.JSONDecodeError) else str(exc))
+        return off(f"{marker} no es un JSON válido: {detail}")
+    if not isinstance(config, dict):
+        return off(f'{marker} debe ser un objeto JSON, como {{"memoria": "mi-proyecto"}}')
+    if "memoria" not in config:
+        return off(f'a {marker} le falta la clave "memoria"')
+    value = config["memoria"]
     if not isinstance(value, str):
         return off(f'"memoria" debe ser un texto en {marker}')
     value = value.strip().lower()
