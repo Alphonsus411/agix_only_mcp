@@ -168,8 +168,9 @@ def _tool(*args, **kwargs):
                     return fn(*a, **kw)
             except storage.StorageBusy as exc:
                 raise tool_errors.expected(
-                    "La memoria de AGIX está en uso por otra sesión o proceso; "
-                    "reintenta en unos segundos.") from exc
+                    "Error transitorio: la memoria de AGIX está en uso por otra sesión o "
+                    "proceso. No es un fallo de tus argumentos: reintenta la misma llamada "
+                    "en unos segundos.") from exc
             except Exception as exc:
                 error, unexpected = tool_errors.convert(exc)
                 if error is exc:

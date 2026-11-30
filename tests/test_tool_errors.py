@@ -67,7 +67,10 @@ def test_memoria_ocupada_es_un_error_esperado_y_reintentable(server, monkeypatch
         raise server.storage.StorageBusy("lock")
     monkeypatch.setattr(server, "_sync", busy)
     r = call(server, "agix_memory_recent", {"n": 1})
-    assert r.is_error and "en uso" in text_of(r) and "reintenta" in text_of(r)
+    msg = text_of(r)
+    assert r.is_error
+    assert "transitorio" in msg and "reintenta la misma llamada" in msg and "en uso" in msg
+    assert "argumentos" in msg  # deja claro que no hay que cambiar los argumentos
 
 
 def test_llamada_correcta_no_es_error(server):
