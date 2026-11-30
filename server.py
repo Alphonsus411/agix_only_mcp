@@ -48,9 +48,14 @@ else:
     _TMP = tempfile.TemporaryDirectory(prefix="agix-off-", ignore_cleanup_errors=True)
     DATA_DIR = Path(_TMP.name).resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-# Varias sesiones comparten la carpeta (storage.py): copia diaria antes de tocar nada.
+NARRATIVE_DB = DATA_DIR / "autonarrativa.db"
+NARRATIVE_RECOVERY = storage.SqliteRecovery("ok")
+# Varias sesiones comparten la carpeta (storage.py). Antes de tocar nada: una base SQLite dañada se
+# aparta y se restaura de la última copia válida (el servidor debe arrancar siempre) y después se
+# hace la copia diaria.
 if SCOPE.enabled:
     with storage.lock(DATA_DIR):
+        NARRATIVE_RECOVERY = storage.recover_sqlite(NARRATIVE_DB)
         storage.daily_backup(DATA_DIR)
 # Retiradas y fusiones de lecciones (curation.py): marcas aparte, AGIX no se entera.
 storage.read_json(DATA_DIR / curation.FILE)  # si está corrupto, se aparta (no se sobrescribe)
@@ -327,16 +332,52 @@ _load_memory()
 _seen[MEMORY_PATH] = storage.mtime(MEMORY_PATH)
 
 # Autonarrativa: experiencias en SQLite + SelfModel (valores, metas, afectos) derivado de ellas.
-NARRATIVE_DB = DATA_DIR / "autonarrativa.db"
 NARRATIVE_SCORES = DATA_DIR / "autonarrativa_scores.json"
-_narrative = AutonarrativeCore(str(NARRATIVE_DB))
-# AGIX abre la conexión en el hilo de importación; las herramientas pueden ejecutarse en otros hilos.
 import sqlite3 as _sqlite3  # noqa: E402
 import threading as _threading  # noqa: E402
 
-_narrative.conn.close()
-_narrative.conn = _sqlite3.connect(str(NARRATIVE_DB), check_same_thread=False)
+NARRATIVE_OFF: str | None = None  # motivo si la autonarrativa está desactivada (base inutilizable)
+
+
+class _NarrativeOff:
+    """Sustituye a AutonarrativeCore cuando la base de datos no se puede usar: cualquier uso lanza
+    un error esperado que explica el motivo, y el resto del MCP sigue funcionando."""
+
+    def __init__(self, reason: str) -> None:
+        object.__setattr__(self, "_reason", reason)
+
+    def __getattr__(self, name: str):
+        raise InputError(f"La autonarrativa está desactivada: {self._reason} "
+                         "El resto del MCP funciona con normalidad.")
+
+
+if NARRATIVE_RECOVERY.status == "bloqueada":
+    NARRATIVE_OFF = NARRATIVE_RECOVERY.reason
+else:
+    try:
+        _narrative = AutonarrativeCore(str(NARRATIVE_DB))
+        # AGIX abre la conexión en el hilo de importación; las herramientas pueden ejecutarse en otros hilos.
+        _narrative.conn.close()
+        _narrative.conn = _sqlite3.connect(str(NARRATIVE_DB), check_same_thread=False)
+    except _sqlite3.Error as exc:
+        NARRATIVE_OFF = (f"no se pudo abrir autonarrativa.db ({type(exc).__name__}: {exc}); no se ha "
+                         "borrado ni modificado nada.")
+        storage.report_problem(f"autonarrativa.db: {NARRATIVE_OFF} La autonarrativa queda desactivada.")
+if NARRATIVE_OFF:
+    _narrative = _NarrativeOff(NARRATIVE_OFF)
 _narrative_lock = _threading.Lock()
+
+
+def _require_narrative() -> None:
+    if NARRATIVE_OFF:
+        raise InputError(f"La autonarrativa está desactivada: {NARRATIVE_OFF} "
+                         "El resto del MCP funciona con normalidad.")
+
+
+def _reject_narrative_ids(ids) -> None:
+    if NARRATIVE_OFF and any(str(i).startswith("n:") for i in ids):
+        raise InputError("No se pueden curar entradas de la autonarrativa (n:...) mientras esté "
+                         f"desactivada: {NARRATIVE_OFF}")
 
 
 class _CorruptText:
@@ -353,7 +394,8 @@ def _lenient_text(raw: bytes):
         return _CORRUPT
 
 
-_narrative.conn.text_factory = _lenient_text  # solo afecta a las lecturas de esta conexión
+if not NARRATIVE_OFF:
+    _narrative.conn.text_factory = _lenient_text  # solo afecta a las lecturas de esta conexión
 
 
 def _narrative_problem(row_id: int, why: str) -> None:
@@ -416,6 +458,8 @@ def _narrative_rows(*, meta: bool = True, embedding_dim: int | None = None):
 def _replay_narrative_self_model() -> None:
     """AGIX no persiste el SelfModel: se reconstruye a partir de la base de datos. Un registro
     corrupto se omite (con aviso); el resto, y las puntuaciones guardadas, se cargan igual."""
+    if NARRATIVE_OFF:
+        return
     rows, _ = _narrative_rows()
     for _id, text, data, _emb in rows:
         _narrative.self_model.update_self_model(Experience(text, data))
@@ -901,6 +945,7 @@ def agix_memory_scope() -> dict:
         "qualia": {"shared": QUALIA_SHARED, "dir": str(QUALIA_DIR) if SCOPE.enabled else None},
         "backups": sorted(d.name for d in backups.iterdir() if d.is_dir()) if backups.exists() else [],
         "storage_problems": list(storage.problems),
+        **({"narrative_disabled": NARRATIVE_OFF} if NARRATIVE_OFF else {}),
     }
 
 
@@ -1281,6 +1326,9 @@ def _ranked(counts: dict, top: int) -> list[dict]:
 
 
 def _narrative_self_summary(top: int = 10) -> dict:
+    if NARRATIVE_OFF:  # el retrato de identidad sigue funcionando, sin la parte narrativa
+        return {"values": [], "goals": [], "affects": [], "planning_score": None,
+                "motivation_score": None, "experiences": 0, "disabled": NARRATIVE_OFF}
     sm = _narrative.self_model
     return {"values": _ranked(sm.values, top), "goals": _ranked(sm.goals, top),
             "affects": _ranked(sm.affective_states, top),
@@ -1293,6 +1341,7 @@ def _narrative_self_summary(top: int = 10) -> dict:
 def agix_narrative_self(top: int = 10) -> dict:
     """Modelo de sí mismo derivado de la autonarrativa: valores, metas y afectos más frecuentes,
     y las puntuaciones de planificación y motivación."""
+    _require_narrative()
     return _narrative_self_summary(top)
 
 
@@ -1499,8 +1548,9 @@ def agix_intention_evaluate(
 METACOG_FILE = DATA_DIR / "metacognicion.json"
 with _quiet():
     _metacog = MetacognitionManager(agent_name="Claude")
-_metacog.autonarrative.conn.close()
-_metacog.autonarrative = _narrative
+if not NARRATIVE_OFF:  # desactivada: la metacognición conserva su autonarrativa en memoria
+    _metacog.autonarrative.conn.close()
+    _metacog.autonarrative = _narrative
 _meta.manager = _metacog  # agix_meta_evaluate comparte historial con agix_decision_*
 
 
@@ -1670,6 +1720,8 @@ def agix_decision_review(max_items: int = 20, store_in_narrative: bool = False) 
     repeated_errors: acciones que han fallado ≥ 2 veces en todo el historial (como el hook de
     inicio); cuentan las fusionadas, que son repeticiones de la que queda, y no las obsoletas.
     """
+    if store_in_narrative:
+        _require_narrative()
     full = _metacog.logic.registro_reflexivo
     active = [e for e in full if _decision_active(e)]
     # El DecisionReviewer de AGIX lee el registro entero: se le enseña solo lo vigente, con las
@@ -1742,8 +1794,10 @@ def _curable_entries() -> dict[str, dict]:
         res = e.get("resultado") or {}
         out[did] = {"text": f"{e.get('accion') or ''}: {curation.lesson(_cur, did, res.get('leccion')) or ''}",
                     "success": bool(res.get("exito")), "timestamp": e.get("timestamp")}
-    with _narrative_lock:
-        rows, _ = _narrative_rows(meta=False)  # aquí solo importan id y texto
+    rows = []
+    if not NARRATIVE_OFF:  # sin autonarrativa, episodios y decisiones siguen siendo curables
+        with _narrative_lock:
+            rows, _ = _narrative_rows(meta=False)  # aquí solo importan id y texto
     for row_id, text, _meta, _emb in rows:
         out[curation.narrative_id(row_id)] = {"text": text, "success": None, "timestamp": row_id}
     return out
@@ -1762,6 +1816,7 @@ def agix_memory_retire(ids: list[str], reason: str = "", restore: bool = False) 
     """
     if not ids:
         raise InputError("Indica al menos un id")
+    _reject_narrative_ids(ids)
     known = _curable_entries()
     unknown = [i for i in ids if i not in known]
     if unknown:
@@ -1821,6 +1876,7 @@ def agix_memory_merge(keep: str, merge: list[str], lesson: str | None = None) ->
     lesson: texto consolidado opcional que sustituye a la lección de `keep` (solo decisiones);
         la original se conserva. Se deshace con agix_memory_retire(ids, restore=True).
     """
+    _reject_narrative_ids([keep, *merge])
     entries = _curable_entries()
     merge = [m for m in dict.fromkeys(merge) if m != keep]
     if not merge:
@@ -2322,6 +2378,8 @@ def agix_identity_event(
     to_narrative: además lo guarda en la autonarrativa con sus valores/metas/afectos, para que
     influya en el modelo de sí mismo y en agix_narrative_evaluate_action.
     """
+    if to_narrative:
+        _require_narrative()  # antes de registrar nada: el hito no debe guardarse a medias
     _identity.agregar_evento(event)
     _save_identity()
     out: dict[str, Any] = {"event": event, "history_length": len(_identity.historia)}
