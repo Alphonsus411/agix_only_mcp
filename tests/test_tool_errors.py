@@ -131,3 +131,36 @@ def test_clean_abrevia_la_carpeta_personal_y_acota_la_longitud():
 def test_clean_no_toca_un_id_ni_un_mensaje_normal():
     msg = "Ids desconocidos en 'ids': ['e:2026-11-30T08:31:23.836538+00:00']"
     assert tool_errors.clean(msg) == msg
+
+
+BS = chr(92)  # barra invertida, sin depender de escapes en el fuente
+
+
+@pytest.mark.parametrize("ident", [
+    "d:2020-01-01T00:00:00",                  # forma de unidad de disco (d:) pero es un id
+    "e:no-existe",
+    "e:2026-11-30T08:31:40.836538+00:00",
+    "n:abc123",
+    "d:",                                     # unidad sin nada detrás
+    "c:foo",                                  # letra de unidad seguida de texto, sin barra
+    "e:con" + BS + "barra" + BS + "invertida",                # barras invertidas dentro del id
+    "e:a" + BS + "b",
+    "d:2020" + BS + "01" + BS + "01",
+])
+def test_clean_no_altera_ids_aunque_parezcan_rutas(ident):
+    msg = f"Ids desconocidos en 'ids': [{ident!r}]. Usa los 'id' que devuelven las búsquedas"
+    out = tool_errors.clean(msg)
+    assert out == msg
+    assert tool_errors.clean(ident) == ident
+
+
+@pytest.mark.parametrize("ident", ["e:no-existe", "d:2020-01-01T00:00:00", "e:con" + BS + "barra"])
+def test_el_id_llega_intacto_al_cliente(server, ident):
+    r = call(server, "agix_memory_retire", {"ids": [ident], "reason": "prueba"})
+    assert r.is_error and ident in text_of(r).replace(BS * 2, BS)
+
+
+def test_clean_sigue_quitando_rutas_reales_junto_a_ids():
+    out = tool_errors.clean(r"id 'd:2020-01-01T00:00:00' no está en C:\Users\ana\datos\memoria.json")
+    assert "'d:2020-01-01T00:00:00'" in out
+    assert "ana" not in out and "memoria.json" in out
