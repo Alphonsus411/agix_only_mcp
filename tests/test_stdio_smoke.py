@@ -2,9 +2,15 @@
 (el ejecutable de Python con server.py como único argumento y PYTHONIOENCODING=utf-8), y habla con
 él por el cliente stdio del SDK de MCP. Comprueba lo que antes se verificaba a mano en cada PR:
 handshake, catálogo exacto de herramientas, stdout limpio (solo JSON-RPC), stderr sin tracebacks,
-llamadas representativas y errores con motivo, todo con aislamiento total del HOME real.
+llamadas representativas y errores con motivo.
+
+Aislamiento: el test nunca lee ni escribe el ~/.agix-mcp real (con el MCP de agix y el hook Stop
+activos en la máquina de quien lo ejecuta, comparar ese directorio daría falsos fallos). En su lugar
+comprueba, de forma determinista, que todas las rutas que informa el servidor caen dentro de las
+carpetas temporales del test y que lo que escribe está donde debe.
 """
 import asyncio
+import json
 import logging
 import os
 import re
@@ -76,7 +82,7 @@ class _CapturaStdio(logging.Handler):
             self.lineas_invalidas.append(record.getMessage())
 
 
-async def _sesion(params: StdioServerParameters, errlog, informe: dict) -> None:
+async def _sesion(params: StdioServerParameters, errlog, informe: dict, completa: bool = True) -> None:
     """Toda la conversación con el servidor; rellena `informe` con lo observado."""
     excepciones: list[BaseException] = []
 
@@ -92,8 +98,11 @@ async def _sesion(params: StdioServerParameters, errlog, informe: dict) -> None:
         async def llamar(nombre: str, args: dict):
             return await asyncio.wait_for(client.call_tool(nombre, args), LLAMADA_MAX)
 
-        informe["herramientas"] = (await asyncio.wait_for(client.list_tools(), LLAMADA_MAX)).tools
         informe["scope"] = await llamar("agix_memory_scope", {})
+        if not completa:
+            informe["excepciones_stdout"] = excepciones
+            return
+        informe["herramientas"] = (await asyncio.wait_for(client.list_tools(), LLAMADA_MAX)).tools
         informe["qualia"] = await llamar("agix_qualia_state", {"diary_entries": 1})
         informe["fuzzy"] = await llamar("agix_fuzzy_infer", {
             "inputs": {"riesgo": {"value": 7, "range": [0, 10]},
@@ -107,49 +116,87 @@ async def _sesion(params: StdioServerParameters, errlog, informe: dict) -> None:
     informe["excepciones_stdout"] = excepciones
 
 
-def _ejecutar(params: StdioServerParameters, errlog) -> dict:
+def _ejecutar(params: StdioServerParameters, errlog, completa: bool = True) -> dict:
     informe: dict = {}
     captura = _CapturaStdio()
     logger = logging.getLogger("mcp.client.stdio")
     logger.addHandler(captura)
     try:
-        asyncio.run(asyncio.wait_for(_sesion(params, errlog, informe), TOTAL_MAX))
+        asyncio.run(asyncio.wait_for(_sesion(params, errlog, informe, completa), TOTAL_MAX))
     finally:
         logger.removeHandler(captura)
     informe["lineas_invalidas"] = captura.lineas_invalidas
     return informe
 
 
-@pytest.fixture(scope="module")
-def sesion_stdio(tmp_path_factory):
-    """Lanza el servidor aislado, ejecuta la sesión completa y devuelve lo observado."""
-    real_home = Path.home()
-    antes_home = _instantanea(real_home / ".agix-mcp", ignorar_cache=False)
-    antes_repo = _instantanea(ROOT, ignorar_cache=True)
+def _ficheros(carpeta: Path) -> list[Path]:
+    return [p for p in carpeta.rglob("*") if p.is_file()] if carpeta.exists() else []
 
+
+def _dentro(ruta, carpeta: Path) -> bool:
+    try:
+        Path(os.path.realpath(ruta)).relative_to(os.path.realpath(carpeta))
+        return True
+    except ValueError:
+        return False
+
+
+def _scope(resultado) -> dict:
+    assert not resultado.is_error, _texto(resultado)
+    return json.loads(_texto(resultado))
+
+
+def _rutas(valor):
+    """Todas las cadenas que son rutas absolutas, a cualquier profundidad (cubre claves nuevas)."""
+    if isinstance(valor, dict):
+        for v in valor.values():
+            yield from _rutas(v)
+    elif isinstance(valor, list):
+        for v in valor:
+            yield from _rutas(v)
+    elif isinstance(valor, str) and os.path.isabs(valor):
+        yield valor
+
+
+def _lanzar(base: Path, nombre: str, con_data: bool, completa: bool) -> dict:
+    """Una sesión con sus propias carpetas temporales (AGIX_MCP_HOME, HOME/USERPROFILE y cwd).
+    Con `con_data` también fija AGIX_MCP_DATA; sin ella el servidor decide las rutas como en uso real."""
+    casa, datos, home_falso, cwd, logs = (
+        base / f"{nombre}-{n}" for n in ("agix-home", "datos", "home", "cwd", "logs"))
+    for d in (casa, home_falso, cwd, logs) + ((datos,) if con_data else ()):
+        d.mkdir()
+    env = {"PYTHONIOENCODING": "utf-8", "AGIX_MCP_HOME": str(casa),
+           "HOME": str(home_falso), "USERPROFILE": str(home_falso)}
+    if con_data:
+        env["AGIX_MCP_DATA"] = str(datos)
+    # Igual que la entrada "agix" de la configuración MCP de Claude Code: el ejecutable de Python y
+    # server.py; solo se añade el aislamiento.
+    params = StdioServerParameters(command=sys.executable, args=[str(ROOT / "server.py")], env=env, cwd=cwd)
+    with open(logs / "stderr.txt", "w+", encoding="utf-8", errors="replace") as errlog:
+        informe = _ejecutar(params, errlog, completa)
+    informe["stderr"] = (logs / "stderr.txt").read_text(encoding="utf-8", errors="replace")
+    informe.update(base=base, casa=casa, datos=datos, home_falso=home_falso, cwd=cwd)
+    informe["ficheros_casa"] = _ficheros(casa) + (_ficheros(datos) if con_data else [])
+    informe["ficheros_home_falso"] = _ficheros(home_falso)
+    return informe
+
+
+@pytest.fixture(scope="module")
+def sesion_stdio():
+    """Sesión completa con AGIX_MCP_DATA fijada (como los demás tests); devuelve lo observado."""
+    antes_repo = _instantanea(ROOT, ignorar_cache=True)
     with tempfile.TemporaryDirectory(prefix="agixmcp-stdio-", ignore_cleanup_errors=True) as base:
-        base = Path(base)
-        casa, datos, home_falso, cwd, logs = (base / n for n in ("agix-home", "datos", "home", "cwd", "logs"))
-        for d in (casa, datos, home_falso, cwd, logs):
-            d.mkdir()
-        # Igual que la entrada "agix" de la configuración MCP de Claude Code: el ejecutable de
-        # Python y server.py; solo se añade el aislamiento.
-        params = StdioServerParameters(
-            command=sys.executable,
-            args=[str(ROOT / "server.py")],
-            env={"PYTHONIOENCODING": "utf-8",
-                 "AGIX_MCP_HOME": str(casa), "AGIX_MCP_DATA": str(datos),
-                 "HOME": str(home_falso), "USERPROFILE": str(home_falso)},
-            cwd=cwd,
-        )
-        with open(logs / "stderr.txt", "w+", encoding="utf-8", errors="replace") as errlog:
-            informe = _ejecutar(params, errlog)
-        informe["stderr"] = (logs / "stderr.txt").read_text(encoding="utf-8", errors="replace")
-        informe["datos"] = datos
-        informe["ficheros_temporales"] = [p.name for p in datos.rglob("*") if p.is_file()]
-        informe["home_cambiado"] = _instantanea(real_home / ".agix-mcp", False) != antes_home
+        informe = _lanzar(Path(base), "a", con_data=True, completa=True)
         informe["repo_cambiado"] = _instantanea(ROOT, True) != antes_repo
         yield informe
+
+
+@pytest.fixture(scope="module")
+def sesion_sin_data():
+    """Sin AGIX_MCP_DATA: el servidor resuelve memoria y Qualia global a partir de AGIX_MCP_HOME,
+    como en uso real. Es la que detecta que se ignore AGIX_MCP_HOME."""
+    with tempfile.TemporaryDirectory(prefix="agixmcp-stdio-", ignore_cleanup_errors=True) as base:
+        yield _lanzar(Path(base), "b", con_data=False, completa=False)
 
 
 # ------------------------------------------------------------------------------------ pruebas
@@ -187,11 +234,36 @@ def test_stderr_sin_tracebacks_en_un_arranque_limpio(sesion_stdio):
 
 
 def test_memory_scope_usa_la_carpeta_temporal(sesion_stdio):
-    r = sesion_stdio["scope"]
-    assert not r.is_error, _texto(r)
-    texto = _texto(r)
-    assert "AGIX_MCP_DATA" in texto
-    assert str(sesion_stdio["datos"]) in texto or sesion_stdio["datos"].name in texto
+    scope = _scope(sesion_stdio["scope"])
+    assert scope["decided_by"] == "variable AGIX_MCP_DATA"
+    assert os.path.realpath(scope["data_dir"]) == os.path.realpath(sesion_stdio["datos"])
+    assert _dentro(scope["qualia"]["dir"], sesion_stdio["datos"])   # con DATA, la Qualia va junto a los datos
+    assert _dentro(scope["project_dir"], sesion_stdio["cwd"])
+
+
+def test_todas_las_rutas_del_servidor_estan_en_las_carpetas_temporales(sesion_stdio):
+    scope = _scope(sesion_stdio["scope"])
+    rutas = list(_rutas(scope))
+    assert len(rutas) >= 3, rutas                      # data_dir, qualia.dir, project_dir como mínimo
+    fuera = [r for r in rutas if not _dentro(r, sesion_stdio["base"])]
+    assert not fuera, f"rutas fuera de las carpetas temporales: {fuera}"
+    assert not scope["storage_problems"], scope["storage_problems"]
+
+
+def test_sin_data_memoria_y_qualia_global_respetan_agix_mcp_home(sesion_sin_data):
+    """Como en uso real (sin AGIX_MCP_DATA): memoria del proyecto y Qualia global dentro de
+    AGIX_MCP_HOME. Si el servidor lo ignora, caen en HOME/USERPROFILE (también temporal) y esto falla."""
+    s = sesion_sin_data
+    scope = _scope(s["scope"])
+    casa = s["casa"]
+    assert _dentro(scope["data_dir"], casa / "proyectos"), scope["data_dir"]
+    assert os.path.realpath(scope["qualia"]["dir"]) == os.path.realpath(casa / "qualia"), scope["qualia"]
+    assert scope["qualia"]["shared"] is True
+    assert _dentro(scope["project_dir"], s["cwd"])
+    fuera = [r for r in _rutas(scope) if not _dentro(r, s["base"])]
+    assert not fuera, f"rutas fuera de las carpetas temporales: {fuera}"
+    assert s["ficheros_casa"], "el servidor no escribió nada en AGIX_MCP_HOME"
+    assert not s["ficheros_home_falso"], f"escribió en HOME en vez de en AGIX_MCP_HOME: {s['ficheros_home_falso']}"
 
 
 def test_qualia_state_responde(sesion_stdio):
@@ -213,7 +285,6 @@ def test_id_invalido_devuelve_error_con_el_motivo(sesion_stdio):
     assert "Ids desconocidos" in texto and "e:no-existe" in texto and "'ids'" in texto
 
 
-def test_no_se_ha_escrito_fuera_de_las_carpetas_temporales(sesion_stdio):
-    assert sesion_stdio["ficheros_temporales"], "el servidor no escribió nada en la carpeta temporal"
-    assert not sesion_stdio["home_cambiado"], "el servidor tocó el ~/.agix-mcp real"
+def test_el_servidor_escribe_en_la_carpeta_temporal_y_no_en_el_repositorio(sesion_stdio):
+    assert sesion_stdio["ficheros_casa"], "el servidor no escribió nada en la carpeta temporal"
     assert not sesion_stdio["repo_cambiado"], "el servidor escribió dentro del repositorio"
