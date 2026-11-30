@@ -167,3 +167,136 @@ def test_clean_sigue_quitando_rutas_reales_junto_a_ids():
     out = tool_errors.clean(r"id 'd:2020-01-01T00:00:00' no está en C:\Users\ana\datos\memoria.json")
     assert "'d:2020-01-01T00:00:00'" in out
     assert "ana" not in out and "memoria.json" in out
+
+
+# ------------------------------- argumentos del usuario: ValueError -> InputError (esperado)
+
+def _es_error_de_argumentos(r, *pistas):
+    msg = text_of(r)
+    assert r.is_error, msg
+    assert "inesperado" not in msg, msg          # no es un fallo del servidor
+    for pista in pistas:
+        assert pista in msg, msg
+    return msg
+
+
+FUZZY_OK = {"inputs": {"riesgo": {"value": 7, "range": [0, 10]}},
+            "output": {"name": "prioridad", "range": [0, 10]},
+            "rules": [{"if": {"riesgo": "alto"}, "then": "alto"}]}
+
+
+def _fuzzy(**cambios):
+    import copy
+    a = copy.deepcopy(FUZZY_OK)
+    for ruta, valor in cambios.items():
+        d = a
+        *claves, ultima = ruta.split("__")
+        for k in claves:
+            d = d[k]
+        d[ultima] = valor
+    return a
+
+
+def test_timeline_start_no_iso_es_error_de_argumentos(server):
+    r = call(server, "agix_memory_timeline", {"start": "no-es-fecha"})
+    _es_error_de_argumentos(r, "'start'", "ISO 8601", "2026-11-30T08:00:00", "no-es-fecha")
+
+
+def test_timeline_end_no_iso_es_error_de_argumentos(server):
+    r = call(server, "agix_memory_timeline", {"start": "2020-01-01", "end": "mañana"})
+    _es_error_de_argumentos(r, "'end'", "ISO 8601", "mañana")
+
+
+def test_timeline_con_fechas_validas_no_falla(server):
+    r = call(server, "agix_memory_timeline", {"start": "2020-01-01", "end": "2030-12-31T23:59:59"})
+    assert not r.is_error
+
+
+def test_fuzzy_valor_de_entrada_no_numerico(server):
+    r = call(server, "agix_fuzzy_infer", _fuzzy(inputs__riesgo__value="abc"))
+    _es_error_de_argumentos(r, "'value'", "'riesgo'", "número", "abc")
+
+
+def test_fuzzy_rango_de_entrada_no_numerico(server):
+    r = call(server, "agix_fuzzy_infer", _fuzzy(inputs__riesgo__range=["a", 10]))
+    _es_error_de_argumentos(r, "range[0]", "'riesgo'", "número")
+
+
+def test_fuzzy_rango_de_salida_no_numerico(server):
+    r = call(server, "agix_fuzzy_infer", _fuzzy(output__range=[0, "diez"]))
+    _es_error_de_argumentos(r, "range[1]", "salida", "diez")
+
+
+def test_fuzzy_valido_sigue_funcionando(server):
+    assert not call(server, "agix_fuzzy_infer", FUZZY_OK).is_error
+
+
+def test_hipotesis_con_peso_no_numerico(server):
+    r = call(server, "agix_resolve_internal_conflict",
+             {"hypotheses": [{"text": "A", "weight": "mucho"}, {"text": "B", "weight": 0.3}]})
+    _es_error_de_argumentos(r, "'weight'", "hipótesis 0", "mucho")
+
+
+def test_hipotesis_validas_siguen_funcionando(server):
+    r = call(server, "agix_resolve_internal_conflict",
+             {"hypotheses": [{"text": "A", "weight": 0.6}, {"text": "B"}]})
+    assert not r.is_error
+
+
+def test_el_error_de_argumentos_conserva_la_causa(server):
+    """raise InputError(...) from e: la excepción original queda encadenada para depurar."""
+    with pytest.raises(tool_errors.InputError) as info:
+        server._as_float("abc", "'x'")
+    assert isinstance(info.value.__cause__, ValueError)
+
+
+# --------------------------- cualquier otro ValueError sigue siendo inesperado (con traceback)
+
+def _es_inesperado(r, tipo):
+    msg = text_of(r)
+    assert r.is_error
+    assert "Error inesperado del servidor" in msg and tipo in msg, msg
+    assert "Traceback" not in msg
+    return msg
+
+
+def test_convert_solo_trata_como_esperado_a_inputerror():
+    assert tool_errors.convert(tool_errors.InputError("x"))[1] is False
+    assert tool_errors.convert(ValueError("de una libreria"))[1] is True
+
+
+@pytest.mark.parametrize("make", [
+    lambda: __import__("json").JSONDecodeError("Expecting value", "doc", 0),
+    lambda: __import__("numpy").linalg.LinAlgError("Singular matrix"),
+    lambda: UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    lambda: ValueError("operands could not be broadcast together"),
+])
+def test_valueerror_de_libreria_es_inesperado_y_deja_traceback(server, monkeypatch, caplog, make):
+    exc = make()
+
+    def boom():
+        raise exc
+    monkeypatch.setattr(server, "_sync", boom)
+    with caplog.at_level(logging.ERROR, logger="agix-mcp"):
+        r = call(server, "agix_memory_recent", {"n": 1})
+    _es_inesperado(r, type(exc).__name__)
+    assert any(x.exc_info and x.exc_info[1] is exc for x in caplog.records)
+
+
+def test_fichero_de_memoria_corrupto_es_inesperado_y_deja_traceback(server, caplog):
+    """Un memoria.json con bytes que no son UTF-8 hace fallar la lectura interna: no es culpa de
+    los argumentos del cliente, y el traceback queda en el log del servidor."""
+    server.MEMORY_PATH.write_bytes(b"\xff\xfe\x00{\x80 corrupto")
+    with caplog.at_level(logging.ERROR, logger="agix-mcp"):
+        r = call(server, "agix_memory_recent", {"n": 1})
+    msg = _es_inesperado(r, "UnicodeDecodeError")
+    assert "argumentos" in msg                      # aclara que no es un fallo de sus argumentos
+    assert str(server.DATA_DIR) not in msg and str(server.MEMORY_PATH) not in msg  # sin rutas
+    rec = [x for x in caplog.records if x.exc_info]
+    assert rec and rec[0].exc_info[0] is UnicodeDecodeError
+
+
+def test_json_mal_formado_se_aparta_y_el_servidor_sigue(server):
+    """Contraste: un JSON roto (texto) lo aparta storage.read_json y la herramienta funciona."""
+    server.MEMORY_PATH.write_text("{esto no es json", encoding="utf-8")
+    assert not call(server, "agix_memory_recent", {"n": 1}).is_error

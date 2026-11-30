@@ -36,6 +36,7 @@ import curation  # noqa: E402
 import memory_scope  # noqa: E402
 import storage  # noqa: E402
 import tool_errors  # noqa: E402
+from tool_errors import InputError  # noqa: E402
 
 START_DIR = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
 SCOPE = memory_scope.resolve(START_DIR)
@@ -188,6 +189,14 @@ def _tool(*args, **kwargs):
 server.tool = _tool
 
 # --------------------------------------------------------------------------- utilidades
+
+
+def _as_float(value: Any, name: str) -> float:
+    """float() sobre un argumento del usuario: si no es un número, InputError que dice cuál."""
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise InputError(f"{name} debe ser un número; recibido {value!r}") from exc
 
 
 def _plain(obj: Any) -> Any:
@@ -634,7 +643,7 @@ _ATOM = re.compile(r"^\s*(?P<neg>no\s+|not\s+|!)?(?P<pred>[\wáéíóúñü]+)\s
 def _parse_atom(text: str) -> tuple[bool, str, tuple[str, ...]]:
     m = _ATOM.match(text)
     if not m:
-        raise ValueError(f"Átomo mal formado: {text!r}. Formato: predicado(a, b)")
+        raise InputError(f"Átomo mal formado: {text!r}. Formato: predicado(a, b)")
     args = tuple(a.strip() for a in m.group("args").split(",") if a.strip())
     return bool(m.group("neg")), m.group("pred"), args
 
@@ -659,14 +668,14 @@ def _split_top(text: str, sep: str) -> list[str]:
 
 def _parse_rule(text: str):
     if "->" not in text:
-        raise ValueError(f"Regla sin '->': {text!r}. Formato: p(X,Y), q(Y,Z) -> r(X,Z)")
+        raise InputError(f"Regla sin '->': {text!r}. Formato: p(X,Y), q(Y,Z) -> r(X,Z)")
     body, head = text.split("->", 1)
     conds = [_parse_atom(a) for a in _split_top(body, ",")]
     heads = [_parse_atom(a) for a in _split_top(head, ",")]
     if any(neg for neg, _, _ in heads):
-        raise ValueError("La conclusión de una regla no puede estar negada")
+        raise InputError("La conclusión de una regla no puede estar negada")
     if not any(not neg for neg, _, _ in conds):
-        raise ValueError("Cada regla necesita al menos una condición positiva")
+        raise InputError("Cada regla necesita al menos una condición positiva")
     return conds, heads
 
 
@@ -698,7 +707,7 @@ def _matches(conds, idx, facts: set, binding: dict):
     if neg:  # negación por fallo: se evalúa con las variables ya ligadas
         ground = _ground(args, binding)
         if any(_is_var(a) and a != "_" for a in ground):
-            raise ValueError("Las variables de una condición negada deben aparecer antes en positivo ('_' sí vale)")
+            raise InputError("Las variables de una condición negada deben aparecer antes en positivo ('_' sí vale)")
         if not any(fp == pred and _unify(ground, fa, {}) is not None for fp, fa in facts):
             yield from _matches(conds, idx + 1, facts, binding)
         return
@@ -736,7 +745,7 @@ def agix_logic_infer(
     for f in facts:
         neg, pred, args = _parse_atom(f)
         if neg:
-            raise ValueError(f"Los hechos no pueden estar negados: {f!r}")
+            raise InputError(f"Los hechos no pueden estar negados: {f!r}")
         base.add((pred, args))
 
     rule_texts = list(rules or [])
@@ -756,7 +765,7 @@ def agix_logic_infer(
                 for _, hpred, hargs in heads:
                     g = _ground(hargs, b)
                     if any(_is_var(a) for a in g):
-                        raise ValueError(f"Variable sin ligar en la conclusión de: {text}")
+                        raise InputError(f"Variable sin ligar en la conclusión de: {text}")
                     if (hpred, g) not in known and all(x["key"] != (hpred, g) for x in new):
                         new.append({"key": (hpred, g), "rule": text, "binding": b, "iteration": iterations})
         if not new:
@@ -833,12 +842,12 @@ def _check_verify_limits(expression: str) -> None:
     import ast
 
     if len(expression) > VERIFY_MAX_LENGTH:
-        raise ValueError(f"Expresión demasiado larga ({len(expression)} caracteres; "
+        raise InputError(f"Expresión demasiado larga ({len(expression)} caracteres; "
                          f"máximo {VERIFY_MAX_LENGTH})")
     names = {v for v in _VERIFY_NAME.findall(expression)
              if not re.fullmatch(r"True|False|and|or|not", v)}
     if len(names) > VERIFY_MAX_VARIABLES:
-        raise ValueError(f"Demasiadas variables ({len(names)}; máximo {VERIFY_MAX_VARIABLES}): "
+        raise InputError(f"Demasiadas variables ({len(names)}; máximo {VERIFY_MAX_VARIABLES}): "
                          f"se probarían 3^{len(names)} asignaciones")
     try:
         tree = ast.parse(expression, mode="eval")
@@ -855,9 +864,9 @@ def _check_verify_limits(expression: str) -> None:
 
     powers = [n for n in ast.walk(tree) if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Pow)]
     if len(powers) > VERIFY_MAX_POWERS:
-        raise ValueError(f"Demasiadas potencias ({len(powers)}; máximo {VERIFY_MAX_POWERS})")
+        raise InputError(f"Demasiadas potencias ({len(powers)}; máximo {VERIFY_MAX_POWERS})")
     if not all(small_exponent(p.right) for p in powers):
-        raise ValueError("El exponente de una potencia debe ser una variable o un número de valor "
+        raise InputError("El exponente de una potencia debe ser una variable o un número de valor "
                          f"absoluto ≤ {VERIFY_MAX_EXPONENT} (no otra potencia ni una operación)")
 
 
@@ -893,8 +902,10 @@ def agix_fuzzy_infer(inputs: dict[str, dict], output: dict, rules: list[dict]) -
 
     terms = ["bajo", "medio", "alto"]
 
-    def universe(rng):
-        lo, hi = float(rng[0]), float(rng[1])
+    def bounds(rng, what):
+        return _as_float(rng[0], f"range[0] de {what}"), _as_float(rng[1], f"range[1] de {what}")
+
+    def universe(lo, hi):
         return np.linspace(lo, hi, 201)
 
     def add_terms(var, lo, hi):
@@ -905,31 +916,31 @@ def agix_fuzzy_infer(inputs: dict[str, dict], output: dict, rules: list[dict]) -
 
     ants = {}
     for name, spec in inputs.items():
-        rng = spec.get("range", [0, 10])
-        a = ctrl.Antecedent(universe(rng), name)
-        add_terms(a, float(rng[0]), float(rng[1]))
+        lo, hi = bounds(spec.get("range", [0, 10]), f"la entrada {name!r} (inputs)")
+        a = ctrl.Antecedent(universe(lo, hi), name)
+        add_terms(a, lo, hi)
         ants[name] = a
-    orng = output.get("range", [0, 10])
-    cons = ctrl.Consequent(universe(orng), output["name"])
-    add_terms(cons, float(orng[0]), float(orng[1]))
+    lo, hi = bounds(output.get("range", [0, 10]), "la salida (output)")
+    cons = ctrl.Consequent(universe(lo, hi), output["name"])
+    add_terms(cons, lo, hi)
 
     frules = []
     for r in rules:
         clauses = []
         for var, term in r["if"].items():
             if var not in ants or term not in terms:
-                raise ValueError(f"Cláusula inválida {var}={term}; términos: {terms}")
+                raise InputError(f"Cláusula inválida {var}={term}; términos: {terms}")
             clauses.append(ants[var][term])
         expr = clauses[0]
         for c in clauses[1:]:
             expr = (expr | c) if r.get("op", "and") == "or" else (expr & c)
         if r["then"] not in terms:
-            raise ValueError(f"Término de salida inválido en 'then': {r['then']!r}; válidos: {terms}")
+            raise InputError(f"Término de salida inválido en 'then': {r['then']!r}; válidos: {terms}")
         frules.append(ctrl.Rule(expr, cons[r["then"]]))
 
     sim = ctrl.ControlSystemSimulation(ctrl.ControlSystem(frules))
     for name, spec in inputs.items():
-        sim.input[name] = float(spec["value"])
+        sim.input[name] = _as_float(spec["value"], f"'value' de la entrada {name!r} (inputs)")
     with _quiet():
         sim.compute()
     value = float(sim.output[output["name"]])
@@ -1062,12 +1073,16 @@ def agix_memory_recent(n: int = 10) -> dict:
             "success_rate": round(ok / len(exps), 3) if exps else None}
 
 
-def _parse_when(value: str, end: bool = False):
+def _parse_when(value: str, end: bool = False, name: str = "start"):
     """Acepta 'YYYY-MM-DD' o ISO completo (sin zona = UTC). Una fecha sola como fin abarca todo
-    ese día."""
+    ese día. `name` es el argumento de la herramienta, para el mensaje de error."""
     from datetime import timedelta
 
-    dt = _to_utc(value)
+    try:
+        dt = _to_utc(value)
+    except ValueError as exc:
+        raise InputError(f"'{name}' debe ser una fecha ISO 8601, como 2026-11-30 o "
+                         f"2026-11-30T08:00:00; recibido {value!r}") from exc
     if end and len(value) == 10:
         dt = dt + timedelta(days=1) - timedelta(microseconds=1)
     return dt
@@ -1083,8 +1098,8 @@ def agix_memory_timeline(start: str, end: str | None = None, n: int = 50,
     include_retired: incluir los episodios retirados o fusionados (llevan la clave "retired").
     Devuelve como mucho los n episodios más recientes del intervalo y el balance de aciertos.
     """
-    lo = _parse_when(start)
-    hi = _parse_when(end, end=True) if end else _datetime.max.replace(tzinfo=_timezone.utc)
+    lo = _parse_when(start, name="start")
+    hi = _parse_when(end, end=True, name="end") if end else _datetime.max.replace(tzinfo=_timezone.utc)
     events = []
     for e in _memory.experiencias:
         if not include_retired and not _episode_active(e):
@@ -1362,7 +1377,7 @@ def agix_ethics_judge(action: dict[str, float], frameworks: list[dict] | None = 
     for s in specs:
         t = s.get("type")
         if t not in _FRAMEWORKS:
-            raise ValueError(f"Marco desconocido {t}; opciones: {list(_FRAMEWORKS)}")
+            raise InputError(f"Marco desconocido {t}; opciones: {list(_FRAMEWORKS)}")
         obj = _FRAMEWORKS[t](s)
         with _quiet():
             score, label = AlignmentInterface([obj]).judge(action if t == "eco" else generic)
@@ -1666,14 +1681,14 @@ def agix_memory_retire(ids: list[str], reason: str = "", restore: bool = False) 
     vuelve a activar (también deshace una fusión de esa entrada).
     """
     if not ids:
-        raise ValueError("Indica al menos un id")
+        raise InputError("Indica al menos un id")
     known = _curable_entries()
     unknown = [i for i in ids if i not in known]
     if unknown:
-        raise ValueError(f"Ids desconocidos en 'ids': {unknown}. Usa los 'id' que devuelven "
+        raise InputError(f"Ids desconocidos en 'ids': {unknown}. Usa los 'id' que devuelven "
                          "agix_memory_search, agix_memory_recent, agix_memory_timeline o agix_decision_review")
     if not restore and not reason.strip():
-        raise ValueError("Indica el motivo (reason) por el que la lección ya no vale")
+        raise InputError("Indica el motivo (reason) por el que la lección ya no vale")
     changed = []
     for i in ids:
         if restore:
@@ -1699,13 +1714,13 @@ def agix_memory_duplicates(threshold: float = 0.6, kinds: list[str] | None = Non
     kinds: ["e", "d", "n"] por defecto todos. Para fusionar un grupo: agix_memory_merge.
     """
     if not 0 < threshold <= 1:
-        raise ValueError("threshold debe estar entre 0 (excluido) y 1")
+        raise InputError("threshold debe estar entre 0 (excluido) y 1")
     kinds = kinds or list(curation.KINDS)
     entries = _curable_entries()
     groups = []
     for k in kinds:
         if k not in curation.KINDS:
-            raise ValueError(f"Tipo desconocido {k!r}; opciones: {list(curation.KINDS)}")
+            raise InputError(f"Tipo desconocido {k!r}; opciones: {list(curation.KINDS)}")
         items = [{"id": i, **v} for i, v in entries.items()
                  if curation.kind(i) == k and not curation.is_retired(_cur, i)]
         for g in curation.duplicate_groups(items, threshold):
@@ -1729,18 +1744,18 @@ def agix_memory_merge(keep: str, merge: list[str], lesson: str | None = None) ->
     entries = _curable_entries()
     merge = [m for m in dict.fromkeys(merge) if m != keep]
     if not merge:
-        raise ValueError("Indica al menos un id distinto de keep en merge")
+        raise InputError("Indica al menos un id distinto de keep en merge")
     unknown = [i for i in [keep, *merge] if i not in entries]
     if unknown:
-        raise ValueError(f"Ids desconocidos en 'keep'/'merge': {unknown}. Usa los 'id' que devuelven "
+        raise InputError(f"Ids desconocidos en 'keep'/'merge': {unknown}. Usa los 'id' que devuelven "
                          "las búsquedas o agix_memory_duplicates")
     if any(curation.kind(m) != curation.kind(keep) for m in merge):
-        raise ValueError("Solo se fusionan entradas del mismo tipo (e:, d: o n:)")
+        raise InputError("Solo se fusionan entradas del mismo tipo (e:, d: o n:)")
     retired = [i for i in [keep, *merge] if curation.is_retired(_cur, i)]
     if retired:
-        raise ValueError(f"Hay entradas ya retiradas o fusionadas: {retired}; restáuralas antes")
+        raise InputError(f"Hay entradas ya retiradas o fusionadas: {retired}; restáuralas antes")
     if lesson and curation.kind(keep) != "d":
-        raise ValueError("Solo las decisiones tienen lección consolidable (lesson)")
+        raise InputError("Solo las decisiones tienen lección consolidable (lesson)")
     for m in merge:
         curation.retire(_cur, m, f"duplicada de {keep}", merged_into=keep)
     if lesson:
@@ -1761,13 +1776,13 @@ def agix_lesson_correct(id: str, lesson: str | None, reason: str) -> dict:
     cambio queda anotado; la lección corregida es la que muestran la revisión y los hooks.
     """
     if curation.kind(id) != "d":
-        raise ValueError("Solo se corrigen lecciones de decisiones (d:...); un episodio "
+        raise InputError("Solo se corrigen lecciones de decisiones (d:...); un episodio "
                          "obsoleto se retira con agix_memory_retire")
     if id not in _curable_entries():
-        raise ValueError(f"Id desconocido en 'id': {id!r}. Usa el 'id' (d:...) de una decisión que "
+        raise InputError(f"Id desconocido en 'id': {id!r}. Usa el 'id' (d:...) de una decisión que "
                          "devuelva agix_decision_review o agix_memory_timeline")
     if not reason.strip():
-        raise ValueError("Indica el motivo (reason) de la corrección")
+        raise InputError("Indica el motivo (reason) de la corrección")
     original = next(((e.get("resultado") or {}).get("leccion") for e in _metacog.logic.registro_reflexivo
                      if curation.decision_id(e.get("timestamp")) == id), None)
     curation.set_lesson(_cur, id, lesson.strip() if lesson else None, reason=reason.strip())
@@ -1812,15 +1827,15 @@ def agix_resolve_internal_conflict(hypotheses: list[dict], threshold: float = 0.
     la segunda es al menos 'threshold'; si no, el conflicto sigue abierto (gana por poco).
     """
     if len(hypotheses) < 2:
-        raise ValueError("Se necesitan al menos dos hipótesis")
+        raise InputError("Se necesitan al menos dos hipótesis")
     # Antes (MetaReflectionEngine): el tono PAD era el de un simulador nuevo (siempre 0) y común a
     # todas las voces; el respaldo era "la cadena aparece en el resumen narrativo" (+0.1 aunque los
     # episodios fueran fracasos) y se acumulaba en cada iteración hasta que la voz respaldada
     # ganaba aunque partiera con mucho menos peso.
     voices = []
-    for h in hypotheses:
+    for i, h in enumerate(hypotheses):
         ev = _memory_evidence(h.get("memory"))
-        weight = float(h.get("weight", 0.5))
+        weight = _as_float(h.get("weight", 0.5), f"'weight' de la hipótesis {i} (hypotheses)")
         voices.append({"text": h["text"], "weight": weight, "evidence": ev,
                        "score": round(weight + 0.2 * ev["outcome"] + 0.1 * ev["affect"], 4)})
     ranked = sorted(voices, key=lambda v: v["score"], reverse=True)
@@ -1984,21 +1999,21 @@ def _qualia_configure(decay, plasticity, name, optimism, introversion, energy, r
     cfg = _load_qualia_config()
     if decay is not None:
         if not 0.0 < decay <= 1.0:
-            raise ValueError("decay debe estar en (0, 1]")
+            raise InputError("decay debe estar en (0, 1]")
         cfg["atenuacion"] = float(decay)
     if plasticity is not None:
         cfg["plasticidad"] = bool(plasticity)
     if modes is not None:
         if modes not in ("balance", "suma"):
-            raise ValueError('modes debe ser "balance" o "suma"')
+            raise InputError('modes debe ser "balance" o "suma"')
         cfg["modos"] = modes
     identity = {"nombre": name, "optimismo": optimism, "introversion": introversion, "energia": energy}
     identity = {k: v for k, v in identity.items() if v is not None}
     for k, v in identity.items():
         if k != "nombre" and not 0.0 <= v <= 1.0:
-            raise ValueError(f"{k} debe estar en [0, 1]")
+            raise InputError(f"{k} debe estar en [0, 1]")
     if identity and not reset:
-        raise ValueError("Cambiar nombre o personalidad requiere reset=True (crea un espíritu nuevo)")
+        raise InputError("Cambiar nombre o personalidad requiere reset=True (crea un espíritu nuevo)")
     cfg.update(identity)
     storage.write_json(QUALIA_CONFIG, cfg)
 
@@ -2072,7 +2087,7 @@ def agix_aesthetic_decide(options: list[dict]) -> dict:
     tristeza según la categoría) es la de esta decisión, sin arrastrar las anteriores.
     """
     if not options:
-        raise ValueError("Se necesita al menos una opción")
+        raise InputError("Se necesita al menos una opción")
     norm = []
     for o in options:
         o = dict(o)
@@ -2345,9 +2360,9 @@ def agix_simulate_agent(observations: int = 10, actions: int = 4, episodes: int 
                              ("episodes", episodes, SIM_MAX_EPISODES),
                              ("max_steps", max_steps, SIM_MAX_STEPS)):
         if not 1 <= value <= top:
-            raise ValueError(f"{name} debe estar entre 1 y {top} (recibido {value})")
+            raise InputError(f"{name} debe estar entre 1 y {top} (recibido {value})")
     if episodes * max_steps > SIM_MAX_TOTAL_STEPS:
-        raise ValueError(f"episodes × max_steps = {episodes * max_steps}; máximo {SIM_MAX_TOTAL_STEPS}")
+        raise InputError(f"episodes × max_steps = {episodes * max_steps}; máximo {SIM_MAX_TOTAL_STEPS}")
 
     from agix.agents.genetic import GeneticAgent
     from agix.autoagent import AutoAgent

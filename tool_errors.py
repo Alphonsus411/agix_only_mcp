@@ -4,10 +4,10 @@ El SDK de MCP solo lleva el texto de la excepción al cliente si es un ToolError
 excepción se considera un fallo interno y el cliente recibe únicamente "Error executing tool
 <nombre>". Aquí se decide qué ve el cliente:
 
-- Error esperado (ValueError de validación, ids desconocidos, estado inválido, memoria ocupada):
-  ToolInputError con el motivo concreto. Es a la vez ToolError y ValueError, así el código y los
-  tests que ya esperan ValueError siguen funcionando.
-- Excepción inesperada: ToolError con el tipo y una descripción breve. El traceback completo lo
+- Error esperado (InputError del propio servidor: validación, ids desconocidos, estado inválido;
+  y memoria ocupada): ToolInputError con el motivo concreto. Es a la vez ToolError y ValueError,
+  así el código y los tests que ya esperan ValueError siguen funcionando.
+- Excepción inesperada (incluido cualquier ValueError que no sea InputError): ToolError con el tipo y una descripción breve. El traceback completo lo
   escribe quien llama (server._tool) en el stderr del servidor, nunca va al cliente.
 
 Todo texto que sale hacia el cliente pasa por clean(): se retiran rutas del sistema y valores o
@@ -33,6 +33,13 @@ _SECRET_NAME_IN_TEXT = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_"
 _WIN_PATH = re.compile(r"(?<![\w])(?:[A-Za-z]:[\\/]|\\\\)[^\s'\"<>|,;)\]}]*")
 _POSIX_PATH = re.compile(r"(?<![\w:.])/(?:home|Users|tmp|var|etc|opt|usr|root|mnt|private|srv|proc)"
                          r"(?:/[^\s'\"<>|,;)\]}]*)?")
+
+
+class InputError(ValueError):
+    """Fallo de entrada que el propio servidor detecta y sabe explicar (argumento inválido, id
+    desconocido, estado no permitido). Es lo único que se trata como error esperado: cualquier
+    otro ValueError (JSONDecodeError, LinAlgError, UnicodeDecodeError...) viene de una librería o
+    de datos corruptos y se trata como inesperado, con traceback en el log."""
 
 
 class ToolInputError(ToolError, ValueError):
@@ -102,7 +109,7 @@ def convert(exc: BaseException) -> tuple[ToolError, bool]:
     """
     if isinstance(exc, ToolError):
         return exc, False
-    if isinstance(exc, ValueError):
+    if isinstance(exc, InputError):
         detail = clean(str(exc)) or "valor no válido"
         return ToolInputError(detail), False
     detail = clean(str(exc), MAX_UNEXPECTED)
