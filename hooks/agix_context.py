@@ -75,6 +75,16 @@ def _cur() -> dict:
     return curation.load(DATA_DIR)
 
 
+_BAD_TEXT = object()  # marcador: un TEXT de SQLite que no es UTF-8 válido
+
+
+def _lenient_text(raw: bytes):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return _BAD_TEXT
+
+
 def _narrative_rows() -> list[tuple[str, dict]]:
     """Entradas vigentes de la autonarrativa (sin las retiradas ni fusionadas ni los resúmenes de
     revisión de decisiones)."""
@@ -83,6 +93,7 @@ def _narrative_rows() -> list[tuple[str, dict]]:
         return []
     try:
         conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        conn.text_factory = _lenient_text  # un TEXT no UTF-8 no debe descartar las demás filas
         try:
             rows = conn.execute("SELECT id, text, metadata FROM experiences ORDER BY id").fetchall()
         finally:
@@ -92,14 +103,24 @@ def _narrative_rows() -> list[tuple[str, dict]]:
     cur = _cur()
     out = []
     for row_id, text, meta in rows:
+        # Registro corrupto (texto o metadatos ilegibles, metadatos que no son un objeto JSON): se
+        # omite, igual que en el servidor. El hook solo lee: no avisa, ni modifica la base de datos.
+        if text is _BAD_TEXT or meta is _BAD_TEXT or meta is None:
+            continue
         if curation.is_retired(cur, curation.narrative_id(row_id)):
             continue
         try:
             data = json.loads(meta)
         except (TypeError, ValueError):
-            data = {}
+            continue
+        if not isinstance(data, dict):
+            continue
         if _is_review_summary(data):
             continue
+        data = dict(data)
+        for key in ("values", "goals"):  # solo listas de textos: lo demás no se puede contar
+            value = data.get(key)
+            data[key] = [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
         out.append((text, data))
     return out
 

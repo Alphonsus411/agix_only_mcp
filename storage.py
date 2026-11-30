@@ -133,6 +133,17 @@ def write_json(path: Path, data, indent: int | None = 2) -> None:
     write_text(path, json.dumps(data, ensure_ascii=False, indent=indent, default=str))
 
 
+def report_problem(message: str) -> None:
+    """Anota un aviso en problems (storage_problems de agix_memory_scope) y en el log (stderr).
+
+    Una sola vez por mensaje: un mismo registro corrupto que se lee en cada llamada, o en cada
+    arranque dentro del mismo proceso, no acumula avisos repetidos."""
+    if message in problems:
+        return
+    problems.append(message)
+    log.warning(message)
+
+
 def quarantine(path: Path, why: str) -> Path | None:
     path = Path(path)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
