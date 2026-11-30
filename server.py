@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import curation  # noqa: E402
 import memory_scope  # noqa: E402
 import storage  # noqa: E402
+import tool_errors  # noqa: E402
 
 START_DIR = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
 SCOPE = memory_scope.resolve(START_DIR)
@@ -159,9 +160,23 @@ def _tool(*args, **kwargs):
     def decorate(fn):
         @_functools.wraps(fn)
         def call(*a, **kw):
-            with storage.lock(DATA_DIR):
-                _sync()
-                return fn(*a, **kw)
+            # Único punto donde se decide qué error ve el cliente (ver tool_errors.py): el SDK
+            # solo lleva el motivo al cliente si la excepción es un ToolError.
+            try:
+                with storage.lock(DATA_DIR):
+                    _sync()
+                    return fn(*a, **kw)
+            except storage.StorageBusy as exc:
+                raise tool_errors.expected(
+                    "La memoria de AGIX está en uso por otra sesión o proceso; "
+                    "reintenta en unos segundos.") from exc
+            except Exception as exc:
+                error, unexpected = tool_errors.convert(exc)
+                if error is exc:
+                    raise
+                if unexpected:  # el traceback completo solo va al stderr del servidor
+                    log.error("Excepción inesperada en %s", fn.__name__, exc_info=True)
+                raise error from exc
 
         register(call)
         return call
@@ -908,7 +923,7 @@ def agix_fuzzy_infer(inputs: dict[str, dict], output: dict, rules: list[dict]) -
         for c in clauses[1:]:
             expr = (expr | c) if r.get("op", "and") == "or" else (expr & c)
         if r["then"] not in terms:
-            raise ValueError(f"Término de salida inválido: {r['then']}")
+            raise ValueError(f"Término de salida inválido en 'then': {r['then']!r}; válidos: {terms}")
         frules.append(ctrl.Rule(expr, cons[r["then"]]))
 
     sim = ctrl.ControlSystemSimulation(ctrl.ControlSystem(frules))
@@ -1654,7 +1669,8 @@ def agix_memory_retire(ids: list[str], reason: str = "", restore: bool = False) 
     known = _curable_entries()
     unknown = [i for i in ids if i not in known]
     if unknown:
-        raise ValueError(f"Ids desconocidos: {unknown}. Usa los 'id' que devuelven las búsquedas")
+        raise ValueError(f"Ids desconocidos en 'ids': {unknown}. Usa los 'id' que devuelven "
+                         "agix_memory_search, agix_memory_recent, agix_memory_timeline o agix_decision_review")
     if not restore and not reason.strip():
         raise ValueError("Indica el motivo (reason) por el que la lección ya no vale")
     changed = []
@@ -1715,7 +1731,8 @@ def agix_memory_merge(keep: str, merge: list[str], lesson: str | None = None) ->
         raise ValueError("Indica al menos un id distinto de keep en merge")
     unknown = [i for i in [keep, *merge] if i not in entries]
     if unknown:
-        raise ValueError(f"Ids desconocidos: {unknown}")
+        raise ValueError(f"Ids desconocidos en 'keep'/'merge': {unknown}. Usa los 'id' que devuelven "
+                         "las búsquedas o agix_memory_duplicates")
     if any(curation.kind(m) != curation.kind(keep) for m in merge):
         raise ValueError("Solo se fusionan entradas del mismo tipo (e:, d: o n:)")
     retired = [i for i in [keep, *merge] if curation.is_retired(_cur, i)]
@@ -1746,7 +1763,8 @@ def agix_lesson_correct(id: str, lesson: str | None, reason: str) -> dict:
         raise ValueError("Solo se corrigen lecciones de decisiones (d:...); un episodio "
                          "obsoleto se retira con agix_memory_retire")
     if id not in _curable_entries():
-        raise ValueError(f"Id desconocido: {id}")
+        raise ValueError(f"Id desconocido en 'id': {id!r}. Usa el 'id' (d:...) de una decisión que "
+                         "devuelva agix_decision_review o agix_memory_timeline")
     if not reason.strip():
         raise ValueError("Indica el motivo (reason) de la corrección")
     original = next(((e.get("resultado") or {}).get("leccion") for e in _metacog.logic.registro_reflexivo
