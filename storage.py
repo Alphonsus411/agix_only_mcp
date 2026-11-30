@@ -7,8 +7,10 @@ escribir borraba lo que habían registrado los demás. Aquí:
 - lock(): bloqueo entre procesos (y reentrante dentro del proceso) sobre .agix.lock.
 - write_text() / write_json(): escritura atómica (temporal + os.replace), con reintentos porque
   en Windows el reemplazo falla mientras otro proceso (p. ej. un hook) tiene el archivo abierto.
-- read_json(): si el archivo está corrupto lo aparta como <nombre>.corrupto-<fecha> y lo
-  anota en problems; nunca se sobrescribe un archivo ilegible.
+- read_json(): si el archivo está corrupto (JSON roto o bytes que no son UTF-8) lo aparta como
+  <nombre>.corrupto-<fecha> con sus bytes intactos y lo anota en problems y en el log (stderr);
+  nunca se sobrescribe un archivo ilegible. Un UTF-8 válido con BOM (Bloc de notas) se lee bien.
+  Se escribe siempre UTF-8 sin BOM.
 - daily_backup(): copia diaria de los datos en backups/AAAA-MM-DD (se conservan 7).
 
 Sin dependencias fuera de la biblioteca estándar.
@@ -16,6 +18,7 @@ Sin dependencias fuera de la biblioteca estándar.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -25,6 +28,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+log = logging.getLogger("agix-mcp.storage")  # a stderr: stdout es el canal del protocolo MCP y de los hooks
+
+READ_ENCODING = "utf-8-sig"  # lee con y sin BOM; write_text escribe siempre "utf-8" (sin BOM)
 LOCK_FILE = ".agix.lock"
 LOCK_TIMEOUT = 15.0
 BACKUP_DIR = "backups"
@@ -131,29 +137,45 @@ def quarantine(path: Path, why: str) -> Path | None:
     path = Path(path)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     target = path.with_name(f"{path.name}.corrupto-{stamp}")
+    n = 1
+    while target.exists():  # dos apartados en el mismo segundo no deben pisarse
+        n += 1
+        target = path.with_name(f"{path.name}.corrupto-{stamp}-{n}")
     try:
-        os.replace(path, target)
+        os.replace(path, target)  # se mueve, no se reescribe: los bytes quedan intactos
     except OSError as exc:
-        problems.append(f"{path.name} está corrupto ({why}) y no se pudo apartar: {exc}")
+        aviso = f"{path.name} está corrupto ({why}) y no se pudo apartar: {exc}"
+        problems.append(aviso)
+        log.warning(aviso)
         return None
-    problems.append(f"{path.name} estaba corrupto ({why}); apartado como {target.name}. "
-                    "Puedes recuperarlo de backups/.")
+    aviso = (f"{path.name} estaba corrupto ({why}). Se apartó sin modificarlo: la copia apartada "
+             f"es el original, con sus bytes intactos, y está en {target}. Alternativa: restaurar "
+             f"una copia anterior desde {path.parent / BACKUP_DIR}{os.sep}.")
+    problems.append(aviso)
+    log.warning(aviso)
     return target
 
 
 def read_json(path: Path, default=None):
-    """Lee un JSON; si no existe devuelve default; si está corrupto lo aparta y devuelve default."""
+    """Lee un JSON; si no existe devuelve default; si está corrupto (JSON roto o bytes que no son
+    UTF-8) lo aparta y devuelve default. UTF-8 con BOM es válido."""
     path = Path(path)
     if not path.exists():
         return default
     for attempt in range(20):
         try:
-            text = path.read_text(encoding="utf-8")
+            raw = path.read_bytes()
             break
         except PermissionError:  # Windows: se está reemplazando en este instante
             time.sleep(0.05)
     else:
         raise StorageBusy(f"No se pudo leer {path.name}")
+    try:
+        text = raw.decode(READ_ENCODING)
+    except UnicodeDecodeError as exc:
+        # el motivo, sin el contenido: solo el tipo de fallo y la posición
+        quarantine(path, f"no es UTF-8 válido: {exc.reason} en el byte {exc.start}")
+        return default
     try:
         return json.loads(text)
     except ValueError as exc:
@@ -182,7 +204,7 @@ def daily_backup(data_dir: Path, keep: int = BACKUP_KEEP) -> Path | None:
         if p.suffix != ".json":
             return True
         try:
-            json.loads(p.read_text(encoding="utf-8"))
+            json.loads(p.read_text(encoding=READ_ENCODING))
             return True
         except (OSError, ValueError):
             return False

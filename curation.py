@@ -43,7 +43,7 @@ def load(data_dir: Path) -> dict:
     if not path.exists():
         return empty()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))  # tolera BOM
     except (OSError, ValueError):
         return empty()
     cur = empty()
