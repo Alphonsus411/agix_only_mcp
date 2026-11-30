@@ -11,7 +11,7 @@ escribir borraba lo que habían registrado los demás. Aquí:
   <nombre>.corrupto-<fecha> con sus bytes intactos y lo anota en problems y en el log (stderr);
   nunca se sobrescribe un archivo ilegible. Un UTF-8 válido con BOM (Bloc de notas) se lee bien.
   Se escribe siempre UTF-8 sin BOM.
-- daily_backup(): copia diaria de los datos en backups/AAAA-MM-DD (se conservan 7). Las bases
+- daily_backup(): copia diaria de los datos en backups/AAAA-MM-DD (se conservan 7; nunca se borra la última copia válida de una base omitida). Las bases
   SQLite se copian con la API de backup de sqlite3 (coherente aunque estén en uso) y cada copia
   se valida con PRAGMA quick_check.
 - recover_sqlite(): al arrancar, una base SQLite dañada se aparta (con sus -wal/-shm/-journal, sin
@@ -449,6 +449,37 @@ def daily_backup(data_dir: Path, keep: int = BACKUP_KEEP) -> Path | None:
         shutil.rmtree(partial, ignore_errors=True)
         return None
     days = sorted(d for d in root.iterdir() if d.is_dir() and not d.name.endswith(".parcial"))
-    for old in days[:-keep] if keep > 0 else []:
+    doomed = days[:-keep] if keep > 0 else []
+    protected = _last_valid_copies(files, days, today, keep)
+    for old in doomed:
+        if old.name in protected:
+            continue
         shutil.rmtree(old, ignore_errors=True)
     return today
+
+
+def _last_valid_copies(files: list[Path], days: list[Path], today: Path, keep: int) -> set[str]:
+    """Nombres de las carpetas de copia que la rotación NO debe borrar: para cada base SQLite que hoy
+    se omitió (dañada o bloqueada), la carpeta más reciente que contenga una versión que pase
+    quick_check, aunque supere `keep`. Avisa en problems. Cuando la base vuelve a copiarse bien, esa
+    carpeta deja de ser la última válida y rota con normalidad."""
+    protected: set[str] = set()
+    window = {d.name for d in (days[-keep:] if keep > 0 else [])}
+    for p in files:
+        if p.suffix != ".db" or (today / p.name).exists():
+            continue
+        for day in reversed(days):
+            copy = day / p.name
+            if day == today or not copy.is_file():
+                continue
+            try:
+                if sqlite_problem(copy) is not None:
+                    continue
+            except (sqlite3.Error, StorageBusy, OSError):
+                continue
+            if day.name not in window:  # solo es noticia si la rotación la habría borrado
+                protected.add(day.name)
+                report_problem(f"Se conserva la copia del {day.name} porque es la última válida de "
+                               f"{p.name}.")
+            break
+    return protected

@@ -424,3 +424,74 @@ def test_dos_cuarentenas_de_la_base_en_el_mismo_segundo_no_se_pisan(tmp_path, mo
     assert sorted(p.read_bytes() for p in base) == sorted(contenidos)
     for p in base:                                  # cada auxiliar queda junto a SU base
         assert Path(str(p) + "-wal").read_bytes() == b"w" + p.read_bytes()
+
+
+# ------------------------------------------------- rotación: nunca se borra la última copia válida
+
+def _dias_sin_base(data: Path, cuantos: int = 8) -> None:
+    """Carpetas de copia antiguas (2026-01-02...) sin la base, para que la válida quede fuera de keep."""
+    for n in range(2, 2 + cuantos):
+        carpeta = data / "backups" / f"2026-01-{n:02d}"
+        carpeta.mkdir(parents=True)
+        (carpeta / "memoria.json").write_text("{}", encoding="utf-8")
+
+
+def _carpetas(data: Path) -> list[str]:
+    return sorted(d.name for d in (data / "backups").iterdir())
+
+
+def test_una_base_omitida_mas_de_keep_dias_conserva_su_ultima_copia_valida(tmp_path):
+    _copia(tmp_path, "2026-01-01", ["viejo"])
+    _dias_sin_base(tmp_path)                         # 8 días más recientes sin la base
+    (tmp_path / "autonarrativa.db").write_bytes(BASURA)
+    (tmp_path / "memoria.json").write_text("{}", encoding="utf-8")
+    storage.problems.clear()
+    hoy = storage.daily_backup(tmp_path, keep=7)
+    carpetas = _carpetas(tmp_path)
+    assert "2026-01-01" in carpetas                  # conservada aunque supere keep
+    assert _textos(tmp_path / "backups" / "2026-01-01" / "autonarrativa.db") == ["viejo"]
+    assert len(carpetas) == 7 + 1 and hoy.name in carpetas
+    assert "2026-01-02" not in carpetas              # el resto rota con normalidad
+    assert any("Se conserva la copia del 2026-01-01 porque es la última válida de autonarrativa.db" in p
+               for p in storage.problems)
+
+
+def test_cuando_la_base_vuelve_a_copiarse_bien_la_carpeta_rota_con_normalidad(tmp_path):
+    _copia(tmp_path, "2026-01-01", ["viejo"])
+    _dias_sin_base(tmp_path)
+    (tmp_path / "autonarrativa.db").write_bytes(BASURA)
+    (tmp_path / "memoria.json").write_text("{}", encoding="utf-8")
+    hoy = storage.daily_backup(tmp_path, keep=7)
+    assert "2026-01-01" in _carpetas(tmp_path)
+    shutil.rmtree(hoy)                               # "al día siguiente", ya con la base sana
+    (tmp_path / "autonarrativa.db").unlink()
+    _crear_bd(tmp_path / "autonarrativa.db", ["nuevo"])
+    storage.problems.clear()
+    hoy = storage.daily_backup(tmp_path, keep=7)
+    assert _textos(hoy / "autonarrativa.db") == ["nuevo"]
+    assert "2026-01-01" not in _carpetas(tmp_path) and len(_carpetas(tmp_path)) == 7
+    assert not any("Se conserva" in p for p in storage.problems)
+
+
+def test_con_la_base_siempre_valida_la_rotacion_no_cambia(tmp_path):
+    _copia(tmp_path, "2026-01-01", ["viejo"])
+    _dias_sin_base(tmp_path)
+    _crear_bd(tmp_path / "autonarrativa.db", ["actual"])
+    storage.problems.clear()
+    hoy = storage.daily_backup(tmp_path, keep=7)
+    assert len(_carpetas(tmp_path)) == 7 and "2026-01-01" not in _carpetas(tmp_path)
+    assert _textos(hoy / "autonarrativa.db") == ["actual"]
+    assert not any("Se conserva" in p for p in storage.problems)
+
+
+def test_si_la_ultima_copia_de_la_base_esta_danada_se_conserva_la_anterior_valida(tmp_path):
+    _copia(tmp_path, "2026-01-01", ["buena"])
+    _dias_sin_base(tmp_path, 2)
+    _copia(tmp_path, "2026-01-05", BASURA)           # más reciente pero inservible
+    _dias_sin_base(tmp_path, 0)
+    for n in range(6, 12):
+        (tmp_path / "backups" / f"2026-01-{n:02d}").mkdir()
+    (tmp_path / "autonarrativa.db").write_bytes(BASURA)
+    (tmp_path / "memoria.json").write_text("{}", encoding="utf-8")
+    storage.daily_backup(tmp_path, keep=7)
+    assert "2026-01-01" in _carpetas(tmp_path) and "2026-01-05" not in _carpetas(tmp_path)
