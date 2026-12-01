@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -1123,12 +1124,20 @@ def _payoff_shape(matrix: list[list[float]], name: str) -> tuple[int, int]:
     return len(matrix), width
 
 
+# nashpy enumera los soportes de ambos jugadores: su coste crece como 2^(filas + columnas) con
+# independencia de la forma. Medido con el peor caso (pagos todos iguales, muchísimos equilibrios):
+# filas + columnas = 12 → 0,24 s; 13 → 0,49 s; 14 → 1,0 s; 18 (9×9) → 21 s; 1×20 → más de 15 s.
+# El tope de 13 deja un margen de ~4× sobre los 2 s en esta máquina.
+NASH_MAX_STRATEGIES = 13
+
+
 @server.tool()
 def agix_nash_equilibria(row_payoffs: list[list[float]], col_payoffs: list[list[float]] | None = None) -> dict:
     """Equilibrios de Nash (enumeración de soportes, nashpy) de un juego bimatricial.
 
     row_payoffs[i][j]: pago del jugador fila con la estrategia i frente a j.
     col_payoffs: pagos del jugador columna; si se omite, juego de suma cero (-row_payoffs).
+    Límite: filas + columnas ≤ 13 (p. ej. 6×7): el coste crece exponencialmente con ese total.
     """
     import nashpy
 
@@ -1138,6 +1147,12 @@ def agix_nash_equilibria(row_payoffs: list[list[float]], col_payoffs: list[list[
         if other != shape:
             raise InputError(f"col_payoffs debe tener la misma forma que row_payoffs "
                              f"({shape[0]}×{shape[1]}); recibido {other[0]}×{other[1]}")
+    if shape[0] + shape[1] > NASH_MAX_STRATEGIES:
+        raise InputError(
+            f"El juego es de {shape[0]}×{shape[1]} (filas + columnas = {shape[0] + shape[1]}; "
+            f"máximo {NASH_MAX_STRATEGIES}): la enumeración de equilibrios crece exponencialmente "
+            f"con ese total y con matrices más grandes no terminaría en un tiempo razonable. "
+            f"Reduce el número de estrategias (p. ej. elimina las dominadas) o divide el juego")
     A = np.array(row_payoffs, dtype=float)
     B = -A if col_payoffs is None else np.array(col_payoffs, dtype=float)
     game = nashpy.Game(A, B)
@@ -1508,6 +1523,8 @@ def agix_ontology_query(
                         nxt.append(t)
                         chain.append({"concept": t, "level": level})
             frontier = nxt
+            if not frontier:  # nada más que recorrer: las demás vueltas serían vacías
+                break
         out["closure"] = {"relation": relation, "reachable": chain}
         inherited = {}
         for item in chain:  # herencia de atributos por la cadena
@@ -2546,14 +2563,53 @@ def agix_identity_portrait(recent_events: int = 5) -> dict:
 # --------------------------------------------------------------------------- métricas y simulación
 
 
+FAGI_WEIGHT_KEYS = ("task", "adaptability", "transfer")
+
+
+def _fagi_weights(weights: dict[str, float]) -> dict[str, float]:
+    """Valida y normaliza los pesos de fAGI; InputError accionable si no son utilizables."""
+    example = '{"task": 0.5, "adaptability": 0.3, "transfer": 0.2}'
+    if not isinstance(weights, dict):
+        raise InputError(f"weights debe ser un objeto con las claves {', '.join(FAGI_WEIGHT_KEYS)}, "
+                         f"p. ej. {example}; recibido {weights!r}")
+    missing = [k for k in FAGI_WEIGHT_KEYS if k not in weights]
+    extra = [k for k in weights if k not in FAGI_WEIGHT_KEYS]
+    if missing or extra:
+        problems = []
+        if missing:
+            problems.append("faltan " + ", ".join(missing))
+        if extra:
+            problems.append("sobran " + ", ".join(repr(k) for k in extra))
+        raise InputError(f"weights debe tener exactamente las claves {', '.join(FAGI_WEIGHT_KEYS)} "
+                         f"({'; '.join(problems)}), p. ej. {example}")
+    clean: dict[str, float] = {}
+    for k in FAGI_WEIGHT_KEYS:
+        v = weights[k]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            raise InputError(f"weights['{k}'] debe ser un número no negativo; recibido {v!r}")
+        clean[k] = float(v)
+    total = sum(clean.values())
+    if total <= 0:
+        raise InputError("weights no puede sumar cero: al menos un peso debe ser mayor que 0, "
+                         f"p. ej. {example}")
+    return {k: v / total for k, v in clean.items()}
+
+
 @server.tool()
 def agix_fagi_index(
     task_scores: list[float],
     adaptability_scores: list[float],
     transfer_scores: list[float],
-    weights: list[float] | None = None,
+    weights: dict[str, float] | None = None,
 ) -> dict:
-    """Índice de generalidad fAGI de AGIX a partir de puntuaciones 0..1."""
+    """Índice de generalidad fAGI de AGIX a partir de puntuaciones 0..1.
+
+    weights: opcional, {"task": x, "adaptability": y, "transfer": z} con las tres claves, números
+    no negativos y suma > 0; se normalizan para que sumen 1 (el índice queda en 0..1). Sin
+    weights se usan los pesos por defecto de AGIX (0.33, 0.33, 0.34).
+    """
+    if weights is not None:
+        weights = _fagi_weights(weights)
     with _quiet():
         v = compute_fagi_index(task_scores, adaptability_scores, transfer_scores, weights)
     return {"fagi_index": round(float(v), 4)}
