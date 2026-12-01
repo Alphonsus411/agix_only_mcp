@@ -44,12 +44,38 @@ BACKUP_KEEP = 7
 
 problems: list[str] = []  # avisos de esta ejecución (archivos apartados, copias fallidas...)
 
+STARTUP_LOCK_TIMEOUT = 2.0  # espera máxima del arranque por el bloqueo; si no, se aplaza (server.py)
+
 _rlock = threading.RLock()
 _local = threading.local()
 
 
 class StorageBusy(RuntimeError):
     pass
+
+
+class PureToolStorageAccess(AssertionError):
+    """Una herramienta marcada como "sin almacenamiento" (o "solo lectura de memoria en proceso")
+    ha llamado a storage. Se ejecutan sin el bloqueo de la carpeta de datos, así que tocar el
+    disco sería una condición de carrera con otras sesiones: es un error de programación."""
+
+
+def _guard(operation: str) -> None:
+    if getattr(_local, "forbid", 0):
+        raise PureToolStorageAccess(
+            f"storage.{operation}() llamado desde una herramienta que se ejecuta fuera del bloqueo "
+            "de la carpeta de datos; si necesita el almacenamiento, hay que sacarla de "
+            "TOOL_STORAGE en server.py")
+
+
+@contextmanager
+def forbid_storage():
+    """Dentro del bloque (en este hilo) cualquier acceso a storage lanza PureToolStorageAccess."""
+    _local.forbid = getattr(_local, "forbid", 0) + 1
+    try:
+        yield
+    finally:
+        _local.forbid -= 1
 
 
 def _try_lock(fh) -> bool:
@@ -84,12 +110,15 @@ def _unlock(fh) -> None:
 
 
 @contextmanager
-def lock(data_dir: Path, timeout: float = LOCK_TIMEOUT):
+def lock(data_dir: Path, timeout: float | None = None):
     """Bloqueo exclusivo de una carpeta de datos entre procesos; reentrante por carpeta en el hilo.
 
     Cada carpeta tiene su propio bloqueo: tomar el de la memoria del proyecto y, dentro, el de
     la Qualia global bloquea las dos. Orden fijo para no provocar interbloqueos: proyecto y
-    después Qualia, nunca al revés."""
+    después Qualia, nunca al revés. timeout: LOCK_TIMEOUT si no se indica (se lee al llamar)."""
+    _guard("lock")
+    if timeout is None:
+        timeout = LOCK_TIMEOUT
     with _rlock:
         held = getattr(_local, "held", None)
         if held is None:
@@ -121,6 +150,7 @@ def lock(data_dir: Path, timeout: float = LOCK_TIMEOUT):
 
 
 def write_text(path: Path, text: str, retries: int = 40) -> None:
+    _guard("write_text")
     path = Path(path)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(text, encoding="utf-8")
@@ -136,6 +166,7 @@ def write_text(path: Path, text: str, retries: int = 40) -> None:
 
 
 def write_json(path: Path, data, indent: int | None = 2) -> None:
+    _guard("write_json")
     write_text(path, json.dumps(data, ensure_ascii=False, indent=indent, default=str))
 
 
@@ -151,6 +182,7 @@ def report_problem(message: str) -> None:
 
 
 def quarantine(path: Path, why: str) -> Path | None:
+    _guard("quarantine")
     path = Path(path)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     target = path.with_name(f"{path.name}.corrupto-{stamp}")
@@ -176,6 +208,7 @@ def quarantine(path: Path, why: str) -> Path | None:
 def read_json(path: Path, default=None):
     """Lee un JSON; si no existe devuelve default; si está corrupto (JSON roto o bytes que no son
     UTF-8) lo aparta y devuelve default. UTF-8 con BOM es válido."""
+    _guard("read_json")
     path = Path(path)
     if not path.exists():
         return default
@@ -201,6 +234,7 @@ def read_json(path: Path, default=None):
 
 
 def mtime(path: Path) -> float | None:
+    _guard("mtime")
     try:
         return Path(path).stat().st_mtime_ns
     except OSError:
@@ -240,6 +274,7 @@ def sqlite_problem(path: Path, timeout: float = 5.0) -> str | None:
     Usa PRAGMA quick_check (con una copia de trabajo si hay -journal/-wal: ver _open_readable). Si
     no se puede comprobar porque está bloqueada u ocupada, lanza StorageBusy: eso NO es un daño y
     no debe llevar a apartarla."""
+    _guard("sqlite_problem")
     path = Path(path)
     if not path.exists():
         return None
@@ -360,6 +395,7 @@ def recover_sqlite(path: Path) -> SqliteRecovery:
     """Comprueba una base SQLite al arrancar; si está dañada la aparta y restaura la última copia
     válida (o empieza vacía). Si no se puede mover (p. ej. otro proceso la tiene abierta en Windows)
     no borra ni sobrescribe nada: devuelve "bloqueada". Siempre avisa en problems y en el log."""
+    _guard("recover_sqlite")
     path = Path(path)
     try:
         reason = sqlite_problem(path)
@@ -396,6 +432,7 @@ def daily_backup(data_dir: Path, keep: int = BACKUP_KEEP) -> Path | None:
     Las bases SQLite se copian con la API de backup (los -wal/-shm/-journal no se copian aparte: la
     copia ya es coherente) y se comprueban con quick_check antes y después: una base dañada, o una
     copia que no pasa la comprobación, se omite con un aviso sin abortar el resto de la copia."""
+    _guard("daily_backup")
     data_dir = Path(data_dir)
     root = data_dir / BACKUP_DIR
     today = root / datetime.now(timezone.utc).strftime("%Y-%m-%d")
