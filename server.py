@@ -53,11 +53,29 @@ NARRATIVE_DB = DATA_DIR / "autonarrativa.db"
 NARRATIVE_RECOVERY = storage.SqliteRecovery("ok")
 # Varias sesiones comparten la carpeta (storage.py). Antes de tocar nada: una base SQLite dañada se
 # aparta y se restaura de la última copia válida (el servidor debe arrancar siempre) y después se
-# hace la copia diaria.
+# hace la copia diaria. Esto necesita el bloqueo de la carpeta, pero dura milisegundos (medido: de
+# 1 a 150 ms). Si otra sesión lo tiene ocupado más de storage.STARTUP_LOCK_TIMEOUT, el servidor
+# arranca igualmente y la tarea se aplaza: la hace la primera herramienta que use el
+# almacenamiento (_run_deferred_startup), que mientras tanto devuelve el error transitorio.
+_DEFERRED_STARTUP: list[str] = []  # tareas de arranque aplazadas: "datos", "qualia"
+
+
+def _startup_data() -> None:
+    """Recuperación de autonarrativa.db y copia diaria. Quien llama sostiene el bloqueo de DATA_DIR."""
+    global NARRATIVE_RECOVERY
+    NARRATIVE_RECOVERY = storage.recover_sqlite(NARRATIVE_DB)
+    storage.daily_backup(DATA_DIR)
+
+
 if SCOPE.enabled:
-    with storage.lock(DATA_DIR):
-        NARRATIVE_RECOVERY = storage.recover_sqlite(NARRATIVE_DB)
-        storage.daily_backup(DATA_DIR)
+    try:
+        with storage.lock(DATA_DIR, timeout=storage.STARTUP_LOCK_TIMEOUT):
+            _startup_data()
+    except storage.StorageBusy:
+        _DEFERRED_STARTUP.append("datos")
+        log.warning("La memoria está ocupada por otra sesión: el arranque continúa y la "
+                    "comprobación de autonarrativa.db y la copia diaria se harán en la primera "
+                    "llamada que use el almacenamiento.")
 # Retiradas y fusiones de lecciones (curation.py): marcas aparte, AGIX no se entera.
 storage.read_json(DATA_DIR / curation.FILE)  # si está corrupto, se aparta (no se sobrescribe)
 _cur = curation.load(DATA_DIR)
@@ -154,10 +172,42 @@ if not SCOPE.enabled:
 
 server = MCPServer(name="agix", version="1.0.0", instructions=INSTRUCTIONS)
 
-# Cada llamada a una herramienta se ejecuta con el bloqueo de la carpeta de datos y tras
-# recargar lo que otras sesiones hayan escrito (_sync): así ninguna sesión pisa los registros
-# de otra. Las herramientas tardan como mucho un par de segundos (ver límites de entrada).
+# Cada llamada a una herramienta que usa el almacenamiento se ejecuta con el bloqueo de la carpeta
+# de datos y tras recargar lo que otras sesiones hayan escrito (_sync): así ninguna sesión pisa los
+# registros de otra.
+#
+# Cuánto dura ese bloqueo depende de lo que la herramienta toque (TOOL_STORAGE; todo lo que no esté
+# aquí es "locked", que es el comportamiento de siempre). Está demostrado en
+# tests/test_tool_storage_scope.py (análisis estático del código alcanzable desde cada herramienta
+# más llamadas reales con storage prohibido):
+#   "none": no toca ni lee el almacenamiento (ni directa ni indirectamente). Se ejecuta SIN el
+#           bloqueo y sin _sync: una llamada lenta ya no impide a otras sesiones arrancar ni usar
+#           la memoria. goal_register y cognitive_cycle guardan estado en memoria del proceso (no
+#           se persiste ni se comparte con otras sesiones).
+#   "read": solo lee estado en memoria que _sync acaba de refrescar y nunca toca el disco ni
+#           SQLite: el bloqueo se toma solo para _sync y se suelta antes de ejecutarla.
+#   "locked": lee y/o escribe (o no se ha podido demostrar que no lo haga): sincronizar, ejecutar
+#           y guardar es un ciclo leer-modificar-escribir que debe ser atómico entre procesos.
+# En "none" y "read" storage lanza PureToolStorageAccess si la herramienta lo llama (salvaguarda).
+#
+# Dentro de UNA sesión las llamadas siguen ejecutándose de una en una (_session_lock): el SDK
+# lanza cada herramienta síncrona en un hilo, y sin este candado las "none" se solaparían con
+# las demás. Es una decisión pendiente de consulta; ver EVIDENCIAS (sección 63).
 import functools as _functools  # noqa: E402
+import threading as _thr  # noqa: E402
+
+TOOL_STORAGE: dict[str, str] = {
+    **dict.fromkeys((
+        "agix_aesthetic_decide", "agix_cognitive_cycle", "agix_emotion_update", "agix_ethics_judge",
+        "agix_fagi_index", "agix_fuzzy_infer", "agix_goal_register", "agix_harmony",
+        "agix_intention_evaluate", "agix_logic_infer", "agix_nash_equilibria", "agix_simulate_agent",
+        "agix_verify_expression"), "none"),
+    **dict.fromkeys((
+        "agix_dreams_recent", "agix_memory_narrative", "agix_memory_recent", "agix_memory_search",
+        "agix_memory_timeline", "agix_metacognition_state", "agix_ontology_query",
+        "agix_resolve_internal_conflict"), "read"),
+}
+_session_lock = _thr.RLock()  # reentrante: agix_identity_event llama a agix_narrative_store
 
 _register_tool = server.tool
 
@@ -166,14 +216,24 @@ def _tool(*args, **kwargs):
     register = _register_tool(*args, **kwargs)
 
     def decorate(fn):
+        mode = TOOL_STORAGE.get(fn.__name__, "locked")
+
         @_functools.wraps(fn)
         def call(*a, **kw):
             # Único punto donde se decide qué error ve el cliente (ver tool_errors.py): el SDK
             # solo lleva el motivo al cliente si la excepción es un ToolError.
             try:
-                with storage.lock(DATA_DIR):
-                    _sync()
-                    return fn(*a, **kw)
+                with _session_lock:
+                    if mode == "none":
+                        with storage.forbid_storage():
+                            return fn(*a, **kw)
+                    with storage.lock(DATA_DIR):
+                        _run_deferred_startup()
+                        _sync()
+                        if mode == "locked":
+                            return fn(*a, **kw)
+                    with storage.forbid_storage():  # "read": ya sin el bloqueo
+                        return fn(*a, **kw)
             except storage.StorageBusy as exc:
                 raise tool_errors.expected(
                     "Error transitorio: la memoria de AGIX está en uso por otra sesión o "
@@ -352,21 +412,30 @@ class _NarrativeOff:
                          "El resto del MCP funciona con normalidad.")
 
 
-if NARRATIVE_RECOVERY.status == "bloqueada":
-    NARRATIVE_OFF = NARRATIVE_RECOVERY.reason
-else:
-    try:
-        _narrative = AutonarrativeCore(str(NARRATIVE_DB))
-        # AGIX abre la conexión en el hilo de importación; las herramientas pueden ejecutarse en otros hilos.
-        _narrative.conn.close()
-        _narrative.conn = _sqlite3.connect(str(NARRATIVE_DB), check_same_thread=False)
-    except _sqlite3.Error as exc:
-        NARRATIVE_OFF = (f"no se pudo abrir autonarrativa.db ({type(exc).__name__}: {exc}); no se ha "
-                         "borrado ni modificado nada.")
-        storage.report_problem(f"autonarrativa.db: {NARRATIVE_OFF} La autonarrativa queda desactivada.")
-if NARRATIVE_OFF:
-    _narrative = _NarrativeOff(NARRATIVE_OFF)
+_narrative = _NarrativeOff("el arranque de la memoria aún no ha terminado")  # sustituido por _init_narrative()
 _narrative_lock = _threading.Lock()
+
+
+def _init_narrative() -> None:
+    """Abre autonarrativa.db (ya comprobada o recuperada por _startup_data) o la desactiva."""
+    global _narrative, NARRATIVE_OFF
+    NARRATIVE_OFF = None
+    if NARRATIVE_RECOVERY.status == "bloqueada":
+        NARRATIVE_OFF = NARRATIVE_RECOVERY.reason
+    else:
+        try:
+            _narrative = AutonarrativeCore(str(NARRATIVE_DB))
+            # AGIX abre la conexión en el hilo de importación; las herramientas pueden ejecutarse en otros hilos.
+            _narrative.conn.close()
+            _narrative.conn = _sqlite3.connect(str(NARRATIVE_DB), check_same_thread=False)
+        except _sqlite3.Error as exc:
+            NARRATIVE_OFF = (f"no se pudo abrir autonarrativa.db ({type(exc).__name__}: {exc}); no se ha "
+                             "borrado ni modificado nada.")
+            storage.report_problem(f"autonarrativa.db: {NARRATIVE_OFF} La autonarrativa queda desactivada.")
+    if NARRATIVE_OFF:
+        _narrative = _NarrativeOff(NARRATIVE_OFF)
+    else:
+        _narrative.conn.text_factory = _lenient_text  # solo afecta a las lecturas de esta conexión
 
 
 def _require_narrative() -> None:
@@ -393,10 +462,6 @@ def _lenient_text(raw: bytes):
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return _CORRUPT
-
-
-if not NARRATIVE_OFF:
-    _narrative.conn.text_factory = _lenient_text  # solo afecta a las lecturas de esta conexión
 
 
 def _narrative_problem(row_id: int, why: str) -> None:
@@ -476,10 +541,16 @@ def _save_narrative_scores() -> None:
                                           "motivation_score": sm.motivation_score}, indent=None)
 
 
-try:
-    _replay_narrative_self_model()
-except Exception as exc:
-    log.warning("No se pudo reconstruir el modelo autonarrativo: %s", exc)
+def _finish_narrative_startup() -> None:
+    _init_narrative()
+    try:
+        _replay_narrative_self_model()
+    except Exception as exc:
+        log.warning("No se pudo reconstruir el modelo autonarrativo: %s", exc)
+
+
+if "datos" not in _DEFERRED_STARTUP:
+    _finish_narrative_startup()
 
 _ontology = Ontology()
 
@@ -535,11 +606,11 @@ def _qualia_tmp() -> str:
     return f"qualia_estado.{os.getpid()}.tmp"
 
 
-def _seed_qualia() -> None:
+def _seed_qualia(timeout: float | None = None) -> None:
     """Primera vez con la Qualia global: se parte de la que había en la raíz de la memoria global."""
     if not QUALIA_SHARED:
         return
-    with storage.lock(QUALIA_DIR):
+    with storage.lock(QUALIA_DIR, timeout=timeout):
         if not QUALIA_STATE_PATH.exists():
             legacy = memory_scope.base_dir()
             for name in memory_scope.QUALIA_FILES:
@@ -549,7 +620,12 @@ def _seed_qualia() -> None:
         storage.daily_backup(QUALIA_DIR)
 
 
-_seed_qualia()
+try:
+    _seed_qualia(storage.STARTUP_LOCK_TIMEOUT)
+except storage.StorageBusy:  # otra sesión usa la Qualia global: se aplaza (ver _run_deferred_startup)
+    _DEFERRED_STARTUP.append("qualia")
+    log.warning("La Qualia global está ocupada por otra sesión: la preparación se hará en la "
+                "primera llamada que use el almacenamiento.")
 
 DEFAULT_QUALIA_CONFIG = {
     "nombre": "Claude",
@@ -750,11 +826,14 @@ def _load_dreams() -> None:
 
 
 try:
-    with storage.lock(DATA_DIR):
+    with storage.lock(DATA_DIR, timeout=storage.STARTUP_LOCK_TIMEOUT):
         _load_dreams()
+    _seen[DREAMS_PATH] = storage.mtime(DREAMS_PATH)
+except storage.StorageBusy:
+    pass  # sin entrada en _seen: el primer _sync (con el bloqueo) los carga
 except Exception as exc:
     log.warning("No se pudo cargar el banco de sueños: %s", exc)
-_seen[DREAMS_PATH] = storage.mtime(DREAMS_PATH)
+    _seen[DREAMS_PATH] = storage.mtime(DREAMS_PATH)
 _loop: SyntheticLoop | None = None
 
 # --------------------------------------------------------------------------- razonamiento lógico
@@ -2411,6 +2490,22 @@ def _save_identity() -> None:
 _identity = _load_identity()
 _seen[IDENTITY_FILE] = storage.mtime(IDENTITY_FILE)
 _seen[DATA_DIR / curation.FILE] = storage.mtime(DATA_DIR / curation.FILE)
+
+
+def _run_deferred_startup() -> None:
+    """Tareas de arranque que no se pudieron hacer porque otra sesión tenía el bloqueo (ver el
+    arranque de server.py). Se llama con el bloqueo de DATA_DIR tomado, antes de _sync. Si el
+    bloqueo de la Qualia sigue ocupado lanza StorageBusy (error transitorio) y se reintenta en la
+    llamada siguiente."""
+    if "datos" in _DEFERRED_STARTUP:
+        _startup_data()
+        _finish_narrative_startup()
+        _DEFERRED_STARTUP.remove("datos")
+        log.warning("Arranque aplazado: comprobación de autonarrativa.db y copia diaria hechas.")
+    if "qualia" in _DEFERRED_STARTUP:
+        _seed_qualia()
+        _DEFERRED_STARTUP.remove("qualia")
+        log.warning("Arranque aplazado: Qualia global preparada.")
 
 
 def _sync() -> None:

@@ -43,9 +43,14 @@ Por defecto todas las sesiones comparten la memoria global (`~/.agix-mcp`). Para
 Cada sesión de Claude Code arranca su propio servidor y todos comparten la carpeta de datos.
 `storage.py` evita que se pisen:
 
-- **Bloqueo entre procesos** (`.agix.lock`): cada herramienta se ejecuta con el bloqueo tomado y
-  tras recargar lo que otras sesiones hayan escrito. Antes, cada servidor reescribía el archivo
-  con su copia en memoria y el último borraba los registros de los demás.
+- **Bloqueo entre procesos** (`.agix.lock`): las herramientas que leen o escriben el
+  almacenamiento se ejecutan con el bloqueo tomado y tras recargar lo que otras sesiones hayan
+  escrito. Antes, cada servidor reescribía el archivo con su copia en memoria y el último borraba
+  los registros de los demás. Las que no lo tocan (lógica, difusa, Nash, ética, simulación...) se
+  ejecutan sin el bloqueo: una llamada lenta no impide a otras sesiones usar la memoria ni
+  arrancar. Dentro de una misma sesión las llamadas siguen yendo de una en una. Si el bloqueo
+  está ocupado al arrancar, el servidor arranca igualmente y las herramientas de almacenamiento
+  devuelven un error transitorio hasta que se libere.
 - **Escritura atómica**: temporal + sustitución, con reintentos (en Windows la sustitución falla
   mientras otro proceso, p. ej. un hook, tiene el archivo abierto).
 - **Archivos corruptos**: se apartan como `<archivo>.corrupto-<fecha>` y se avisa en
