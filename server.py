@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -1025,7 +1026,15 @@ def agix_fuzzy_infer(inputs: dict[str, dict], output: dict, rules: list[dict]) -
     terms = ["bajo", "medio", "alto"]
 
     def bounds(rng, what):
-        return _as_float(rng[0], f"range[0] de {what}"), _as_float(rng[1], f"range[1] de {what}")
+        if not isinstance(rng, (list, tuple)) or len(rng) < 2:
+            raise InputError(f"'range' de {what} debe ser [mínimo, máximo] (dos números); "
+                             f"recibido {rng!r}")
+        lo = _as_float(rng[0], f"range[0] de {what}")
+        hi = _as_float(rng[1], f"range[1] de {what}")
+        if lo > hi:
+            raise InputError(f"'range' de {what} debe tener el mínimo antes que el máximo "
+                             f"([{lo:g}, {hi:g}] está invertido); usa [{hi:g}, {lo:g}]")
+        return lo, hi
 
     def universe(lo, hi):
         return np.linspace(lo, hi, 201)
@@ -1038,20 +1047,36 @@ def agix_fuzzy_infer(inputs: dict[str, dict], output: dict, rules: list[dict]) -
 
     ants = {}
     for name, spec in inputs.items():
+        if "value" not in spec:
+            raise InputError(f"Falta 'value' en la entrada {name!r} (inputs); "
+                             f"ejemplo: {{\"value\": 7, \"range\": [0, 10]}}")
         lo, hi = bounds(spec.get("range", [0, 10]), f"la entrada {name!r} (inputs)")
         a = ctrl.Antecedent(universe(lo, hi), name)
         add_terms(a, lo, hi)
         ants[name] = a
+    if "name" not in output:
+        raise InputError("Falta 'name' en output; ejemplo: {\"name\": \"prioridad\", \"range\": [0, 10]}")
     lo, hi = bounds(output.get("range", [0, 10]), "la salida (output)")
     cons = ctrl.Consequent(universe(lo, hi), output["name"])
     add_terms(cons, lo, hi)
 
+    if not rules:
+        raise InputError("'rules' necesita al menos una regla, p. ej. "
+                         "{\"if\": {\"riesgo\": \"alto\"}, \"then\": \"alto\"}")
     frules = []
-    for r in rules:
+    used = set()
+    for i, r in enumerate(rules):
+        if "if" not in r or "then" not in r:
+            raise InputError(f"La regla {i} (rules) necesita 'if' y 'then'; recibido con las "
+                             f"claves {sorted(r)}")
+        if not isinstance(r["if"], dict) or not r["if"]:
+            raise InputError(f"'if' de la regla {i} (rules) debe ser un objeto no vacío "
+                             f"{{entrada: término}}; recibido {r['if']!r}")
         clauses = []
         for var, term in r["if"].items():
             if var not in ants or term not in terms:
                 raise InputError(f"Cláusula inválida {var}={term}; términos: {terms}")
+            used.add(var)
             clauses.append(ants[var][term])
         expr = clauses[0]
         for c in clauses[1:]:
@@ -1060,15 +1085,50 @@ def agix_fuzzy_infer(inputs: dict[str, dict], output: dict, rules: list[dict]) -
             raise InputError(f"Término de salida inválido en 'then': {r['then']!r}; válidos: {terms}")
         frules.append(ctrl.Rule(expr, cons[r["then"]]))
 
+    unused = [n for n in inputs if n not in used]
+    if unused:
+        raise InputError(f"Las entradas {unused} (inputs) no aparecen en ninguna regla: añade una "
+                         "regla que las use en 'if' o quítalas de inputs")
+
     sim = ctrl.ControlSystemSimulation(ctrl.ControlSystem(frules))
     for name, spec in inputs.items():
         sim.input[name] = _as_float(spec["value"], f"'value' de la entrada {name!r} (inputs)")
+    no_output = (f"No se pudo calcular la salida {output['name']!r}: ninguna regla se activó con "
+                 "estos valores (o los rangos son demasiado grandes). Ajusta 'value' o 'range' de "
+                 "las entradas, o añade reglas que cubran este caso")
     with _quiet():
-        sim.compute()
-    value = float(sim.output[output["name"]])
+        try:
+            sim.compute()
+        except ValueError as exc:  # scikit-fuzzy: "Crisp output cannot be calculated..."
+            if "Crisp output cannot be calculated" not in str(exc):
+                raise
+            raise InputError(no_output) from exc
+    try:
+        value = float(sim.output[output["name"]])
+    except KeyError as exc:  # esta versión de scikit-fuzzy no deja la salida si nada se activa
+        raise InputError(no_output) from exc
     memberships = {t: float(fuzz.interp_membership(cons.universe, cons[t].mf, value)) for t in terms}
     return {"output": output["name"], "value": round(value, 4),
             "term": max(memberships, key=memberships.get), "memberships": _plain(memberships)}
+
+
+def _payoff_shape(matrix: list[list[float]], name: str) -> tuple[int, int]:
+    """(filas, columnas) de una matriz de pagos; InputError si está vacía o es irregular."""
+    if not matrix:
+        raise InputError(f"{name} debe ser una matriz no vacía, p. ej. [[3, 0], [5, 1]]")
+    width = len(matrix[0])
+    for i, row in enumerate(matrix):
+        if len(row) != width:
+            raise InputError(f"{name} debe ser rectangular: la fila {i} tiene {len(row)} pagos y la "
+                             f"fila 0 tiene {width}")
+    return len(matrix), width
+
+
+# nashpy enumera los soportes de ambos jugadores: su coste crece como 2^(filas + columnas) con
+# independencia de la forma. Medido con el peor caso (pagos todos iguales, muchísimos equilibrios):
+# filas + columnas = 12 → 0,24 s; 13 → 0,49 s; 14 → 1,0 s; 18 (9×9) → 21 s; 1×20 → más de 15 s.
+# El tope de 13 deja un margen de ~4× sobre los 2 s en esta máquina.
+NASH_MAX_STRATEGIES = 13
 
 
 @server.tool()
@@ -1077,9 +1137,22 @@ def agix_nash_equilibria(row_payoffs: list[list[float]], col_payoffs: list[list[
 
     row_payoffs[i][j]: pago del jugador fila con la estrategia i frente a j.
     col_payoffs: pagos del jugador columna; si se omite, juego de suma cero (-row_payoffs).
+    Límite: filas + columnas ≤ 13 (p. ej. 6×7): el coste crece exponencialmente con ese total.
     """
     import nashpy
 
+    shape = _payoff_shape(row_payoffs, "row_payoffs")
+    if col_payoffs is not None:
+        other = _payoff_shape(col_payoffs, "col_payoffs")
+        if other != shape:
+            raise InputError(f"col_payoffs debe tener la misma forma que row_payoffs "
+                             f"({shape[0]}×{shape[1]}); recibido {other[0]}×{other[1]}")
+    if shape[0] + shape[1] > NASH_MAX_STRATEGIES:
+        raise InputError(
+            f"El juego es de {shape[0]}×{shape[1]} (filas + columnas = {shape[0] + shape[1]}; "
+            f"máximo {NASH_MAX_STRATEGIES}): la enumeración de equilibrios crece exponencialmente "
+            f"con ese total y con matrices más grandes no terminaría en un tiempo razonable. "
+            f"Reduce el número de estrategias (p. ej. elimina las dominadas) o divide el juego")
     A = np.array(row_payoffs, dtype=float)
     B = -A if col_payoffs is None else np.array(col_payoffs, dtype=float)
     game = nashpy.Game(A, B)
@@ -1206,7 +1279,11 @@ def _parse_when(value: str, end: bool = False, name: str = "start"):
         raise InputError(f"'{name}' debe ser una fecha ISO 8601, como 2026-11-30 o "
                          f"2026-11-30T08:00:00; recibido {value!r}") from exc
     if end and len(value) == 10:
-        dt = dt + timedelta(days=1) - timedelta(microseconds=1)
+        try:
+            dt = dt + timedelta(days=1) - timedelta(microseconds=1)
+        except OverflowError as exc:  # 9999-12-31 + 1 día no existe
+            raise InputError(f"'{name}' ({value!r}) está en el último día que admite el calendario; "
+                             "usa una fecha anterior, p. ej. 9999-12-30") from exc
     return dt
 
 
@@ -1446,6 +1523,8 @@ def agix_ontology_query(
                         nxt.append(t)
                         chain.append({"concept": t, "level": level})
             frontier = nxt
+            if not frontier:  # nada más que recorrer: las demás vueltas serían vacías
+                break
         out["closure"] = {"relation": relation, "reachable": chain}
         inherited = {}
         for item in chain:  # herencia de atributos por la cadena
@@ -1482,6 +1561,18 @@ _FRAMEWORKS = {
 }
 
 
+def _check_framework_config(kind: str, cfg: dict, index: int) -> None:
+    """'weights' (utilitarian) y 'rules' (deontological) deben ser {clave: número}."""
+    key = {"utilitarian": "weights", "deontological": "rules"}.get(kind)
+    if key is None or cfg.get(key) is None:
+        return
+    where = f"'{key}' del marco {kind!r} (frameworks[{index}])"
+    if not isinstance(cfg[key], dict):
+        raise InputError(f"{where} debe ser un objeto {{clave: número}}; recibido {cfg[key]!r}")
+    for k, v in cfg[key].items():
+        _as_float(v, f"{where}, clave {k!r},")
+
+
 @server.tool()
 def agix_ethics_judge(action: dict[str, float], frameworks: list[dict] | None = None) -> dict:
     """Evalúa una acción con uno o varios marcos éticos de AGIX.
@@ -1503,10 +1594,11 @@ def agix_ethics_judge(action: dict[str, float], frameworks: list[dict] | None = 
                            {"type": "deontological", "rules": {k: 0.6 for k in generic}},
                            {"type": "virtue"}]
     verdicts = {}
-    for s in specs:
+    for i, s in enumerate(specs):
         t = s.get("type")
         if t not in _FRAMEWORKS:
             raise InputError(f"Marco desconocido {t}; opciones: {list(_FRAMEWORKS)}")
+        _check_framework_config(t, s, i)
         obj = _FRAMEWORKS[t](s)
         with _quiet():
             score, label = AlignmentInterface([obj]).judge(action if t == "eco" else generic)
@@ -1529,6 +1621,10 @@ def agix_intention_evaluate(
     goals: [{"nombre": str, "prioridad": 0..10, "incompatibles": [nombres]}] -> nivel de conflicto 0..1.
     history: [{"etica": 0..1, "motivacion": 0..1}] -> veredicto sobre la conducta.
     """
+    for i, item in enumerate(history or []):
+        for key in ("etica", "motivacion"):
+            if key in item:
+                _as_float(item[key], f"'{key}' del elemento {i} de 'history'")
     ev = IntentionEvaluator()
     out: dict[str, Any] = {}
     with _quiet():
@@ -1603,6 +1699,13 @@ def agix_meta_evaluate(context: dict, action: str, result: dict) -> dict:
     La acción queda en el registro persistente de decisiones: la coherencia es la de todo el historial
     (compartido con agix_decision_record / agix_decision_review).
     """
+    if context.get("historial") is not None and not isinstance(context["historial"], list):
+        raise InputError("'historial' de 'context' debe ser una lista de {\"etica\", \"motivacion\"}; "
+                         f"recibido {context['historial']!r}")
+    if result.get("impacto") is not None and not isinstance(result["impacto"], dict):
+        raise InputError("'impacto' de 'result' debe ser un objeto con puntuaciones 0..1 "
+                         f"(pro_vida, no_dano, respeto o beneficio, riesgo, cooperacion); "
+                         f"recibido {result['impacto']!r}")
     with _quiet():
         report = _meta.meta_evaluate(context, action, result)
         message = "No sé qué pensar de esta acción" if report["coherence"] is None else (
@@ -1970,6 +2073,12 @@ def agix_resolve_internal_conflict(hypotheses: list[dict], threshold: float = 0.
     # ganaba aunque partiera con mucho menos peso.
     voices = []
     for i, h in enumerate(hypotheses):
+        if "text" not in h:
+            raise InputError(f"Falta 'text' en la hipótesis {i} (hypotheses); ejemplo: "
+                             "{\"text\": \"opción A\", \"weight\": 0.6}")
+        if h.get("memory") is not None and not isinstance(h["memory"], str):
+            raise InputError(f"'memory' de la hipótesis {i} (hypotheses) debe ser texto; "
+                             f"recibido {h['memory']!r}")
         ev = _memory_evidence(h.get("memory"))
         weight = _as_float(h.get("weight", 0.5), f"'weight' de la hipótesis {i} (hypotheses)")
         voices.append({"text": h["text"], "weight": weight, "evidence": ev,
@@ -2020,6 +2129,10 @@ def agix_emotion_update(
     weights: efecto PAD de cada estímulo, p. ej. {"amenaza": [-0.4, 0.6, -0.3], "logro": [0.5, 0.3, 0.4]}.
     feelings: emociones previas con intensidad, p. ej. {"miedo": 0.7}.
     """
+    for k, v in weights.items():
+        if len(v) > 3:
+            raise InputError(f"weights[{k!r}] debe tener como máximo 3 valores "
+                             f"[placer, activación, dominancia]; recibidos {len(v)}")
     pesos = {k: PADState(*map(float, v)) for k, v in weights.items()}
     sim = EmotionSimulator(pesos=pesos)
     qualia = EmotionalState()
@@ -2229,6 +2342,9 @@ def agix_aesthetic_decide(options: list[dict]) -> dict:
         o = dict(o)
         if "simetria" in o and "simetría" not in o:
             o["simetría"] = o.pop("simetria")
+        for key in ("simetría", "coherencia", "emotividad"):
+            if key in o:
+                _as_float(o[key], f"'{key}' de la opción {len(norm)} (options)")
         norm.append(o)
     motor = AestheticEngine()
     scored = [{"nombre": o.get("nombre", f"opción {i + 1}"), "score": motor.evaluar(o),
@@ -2447,14 +2563,53 @@ def agix_identity_portrait(recent_events: int = 5) -> dict:
 # --------------------------------------------------------------------------- métricas y simulación
 
 
+FAGI_WEIGHT_KEYS = ("task", "adaptability", "transfer")
+
+
+def _fagi_weights(weights: dict[str, float]) -> dict[str, float]:
+    """Valida y normaliza los pesos de fAGI; InputError accionable si no son utilizables."""
+    example = '{"task": 0.5, "adaptability": 0.3, "transfer": 0.2}'
+    if not isinstance(weights, dict):
+        raise InputError(f"weights debe ser un objeto con las claves {', '.join(FAGI_WEIGHT_KEYS)}, "
+                         f"p. ej. {example}; recibido {weights!r}")
+    missing = [k for k in FAGI_WEIGHT_KEYS if k not in weights]
+    extra = [k for k in weights if k not in FAGI_WEIGHT_KEYS]
+    if missing or extra:
+        problems = []
+        if missing:
+            problems.append("faltan " + ", ".join(missing))
+        if extra:
+            problems.append("sobran " + ", ".join(repr(k) for k in extra))
+        raise InputError(f"weights debe tener exactamente las claves {', '.join(FAGI_WEIGHT_KEYS)} "
+                         f"({'; '.join(problems)}), p. ej. {example}")
+    clean: dict[str, float] = {}
+    for k in FAGI_WEIGHT_KEYS:
+        v = weights[k]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            raise InputError(f"weights['{k}'] debe ser un número no negativo; recibido {v!r}")
+        clean[k] = float(v)
+    total = sum(clean.values())
+    if total <= 0:
+        raise InputError("weights no puede sumar cero: al menos un peso debe ser mayor que 0, "
+                         f"p. ej. {example}")
+    return {k: v / total for k, v in clean.items()}
+
+
 @server.tool()
 def agix_fagi_index(
     task_scores: list[float],
     adaptability_scores: list[float],
     transfer_scores: list[float],
-    weights: list[float] | None = None,
+    weights: dict[str, float] | None = None,
 ) -> dict:
-    """Índice de generalidad fAGI de AGIX a partir de puntuaciones 0..1."""
+    """Índice de generalidad fAGI de AGIX a partir de puntuaciones 0..1.
+
+    weights: opcional, {"task": x, "adaptability": y, "transfer": z} con las tres claves, números
+    no negativos y suma > 0; se normalizan para que sumen 1 (el índice queda en 0..1). Sin
+    weights se usan los pesos por defecto de AGIX (0.33, 0.33, 0.34).
+    """
+    if weights is not None:
+        weights = _fagi_weights(weights)
     with _quiet():
         v = compute_fagi_index(task_scores, adaptability_scores, transfer_scores, weights)
     return {"fagi_index": round(float(v), 4)}
@@ -2499,6 +2654,8 @@ def agix_simulate_agent(observations: int = 10, actions: int = 4, episodes: int 
                              ("max_steps", max_steps, SIM_MAX_STEPS)):
         if not 1 <= value <= top:
             raise InputError(f"{name} debe estar entre 1 y {top} (recibido {value})")
+    if seed is not None and not 0 <= seed < 2 ** 32:
+        raise InputError(f"seed debe estar entre 0 y {2 ** 32 - 1} (recibido {seed})")
     if episodes * max_steps > SIM_MAX_TOTAL_STEPS:
         raise InputError(f"episodes × max_steps = {episodes * max_steps}; máximo {SIM_MAX_TOTAL_STEPS}")
 

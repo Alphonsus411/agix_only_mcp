@@ -109,7 +109,7 @@ cuenta como repetición de la que queda y una retirada por obsoleta deja de cont
 | `agix_logic_infer` | `Fact` + motor propio | Encadenamiento hacia delante hasta punto fijo, variables, negación por fallo, `transitive`/`symmetric`, `query`, traza de derivación |
 | `agix_verify_expression` | `evaluation.formal.verifier` | sat/unsat en dominio {-1,0,1} |
 | `agix_fuzzy_infer` | scikit-fuzzy | Mamdani con términos bajo/medio/alto |
-| `agix_nash_equilibria` | nashpy | Equilibrios de Nash de cualquier juego bimatricial |
+| `agix_nash_equilibria` | nashpy | Equilibrios de Nash de juegos bimatriciales (filas + columnas ≤ 13) |
 | `agix_memory_record/search/recent` | `EpisodicMemory` (+ `GestorDeMemoria`) | Memoria episódica persistente (búsqueda por palabras clave sin tildes + similitud) |
 | `agix_memory_timeline` | `EpisodicMemory` | Episodios entre fechas (UTC), en orden y con balance de aciertos |
 | `agix_memory_narrative` | `NarrativeMemoryTree` | Resumen narrativo jerárquico con pérdida (se reconstruye al arrancar) |
