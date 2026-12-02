@@ -268,7 +268,35 @@ def test_base_ocupada_se_distingue_de_danada(tmp_path):
         conn.rollback()
         conn.close()
     assert "autonarrativa.db estaba ocupada y no se pudo leer (database is locked)." in ctx
-    assert time.monotonic() - inicio < 25
+    # Antes esperaba los 5 s por defecto de sqlite3 al iniciar la sesión; ahora, medio segundo
+    # (el resto es arrancar Python). Margen amplio para Windows y el CI.
+    assert time.monotonic() - inicio < 3
+
+
+def test_una_escritura_breve_no_deja_sin_autonarrativa(tmp_path, monkeypatch):
+    """La espera es corta pero no nula: un bloqueo que dura lo que una escritura normal se espera
+    y la autonarrativa se lee entera, sin aviso."""
+    import threading
+
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import agix_context
+
+    db = tmp_path / "autonarrativa.db"
+    conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+    conn.execute("CREATE TABLE experiences (id INTEGER PRIMARY KEY, text TEXT, metadata TEXT)")
+    conn.execute("""INSERT INTO experiences (text, metadata) VALUES ('hola', '{"values": ["calma"]}')""")
+    monkeypatch.setattr(agix_context, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(agix_context, "PROBLEMS", [])
+    conn.execute("BEGIN EXCLUSIVE")
+    liberar = threading.Timer(0.15, conn.rollback)
+    liberar.start()
+    try:
+        filas = agix_context._narrative_rows()
+    finally:
+        liberar.join()
+        conn.close()
+    assert agix_context.PROBLEMS == []
+    assert [(t, m["values"]) for t, m in filas] == [("hola", ["calma"])]
 
 
 def test_json_roto_se_avisa_sin_perder_lo_demas(tmp_path):
