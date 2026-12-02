@@ -32,15 +32,20 @@ def agix_hooks() -> dict:
     context = REPO / "hooks" / "agix_context.py"
     stop = REPO / "hooks" / "agix_stop.py"
 
-    def entry(script: Path, mode: str = "", timeout: int = 10) -> dict:
+    def entry(script: Path, mode: str = "", timeout: int = 10, background: bool = False) -> dict:
         # Claude Code solo admite una cadena en "command" (no hay campo "args"): todo va en ella,
         # con las rutas entre comillas por si contienen espacios.
         command = f'"{python.as_posix()}" "{script.as_posix()}"' + (f" {mode}" if mode else "")
-        return {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
+        hook = {"type": "command", "command": command, "timeout": timeout}
+        if background:
+            hook["async"] = True
+        return {"hooks": [hook]}
 
-    # Stop importa el servidor (numpy + AGIX) para registrar la experiencia: necesita más margen.
+    # Stop importa el servidor (numpy + AGIX) para registrar la experiencia: ~1,3 s medidos en
+    # Windows, que el fin de cada turno esperaba. No devuelve nada a Claude, así que va en segundo
+    # plano ("async"). Los de contexto no: su salida tiene que llegar antes del turno.
     return {"SessionStart": entry(context, "session"), "UserPromptSubmit": entry(context, "prompt"),
-            "Stop": entry(stop, timeout=30)}
+            "Stop": entry(stop, timeout=30, background=True)}
 
 
 def _is_agix(group: dict) -> bool:

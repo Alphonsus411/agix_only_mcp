@@ -187,6 +187,28 @@ def test_instalador_incluye_el_hook_stop():
     assert "agix_stop.py" in hook["command"] and hook["timeout"] >= 30
 
 
+def test_solo_el_hook_stop_va_en_segundo_plano():
+    """Stop no devuelve nada a Claude: en segundo plano no retrasa el fin del turno. Los de contexto
+    deben seguir siendo síncronos, o su salida llegaría un turno tarde."""
+    hooks = _installer().agix_hooks()
+    assert hooks["Stop"]["hooks"][0]["async"] is True
+    for event in ("SessionStart", "UserPromptSubmit"):
+        assert "async" not in hooks[event]["hooks"][0], event
+    snippet = json.loads((SCRIPT.parent / "settings-snippet.json").read_text(encoding="utf-8"))
+    assert snippet["hooks"]["Stop"][0]["hooks"][0]["async"] is True
+    assert all("async" not in snippet["hooks"][e][0]["hooks"][0]
+               for e in ("SessionStart", "UserPromptSubmit"))
+
+
+def test_reinstalar_pasa_el_stop_antiguo_a_segundo_plano():
+    """Quien ya tenía los hooks instalados recibe el "async" con solo reinstalar."""
+    inst = _installer()
+    antiguo = json.loads(json.dumps(inst.agix_hooks()))
+    del antiguo["Stop"]["hooks"][0]["async"]
+    merged = inst.merge({"hooks": {e: [g] for e, g in antiguo.items()}})
+    assert [g["hooks"][0].get("async") for g in merged["hooks"]["Stop"]] == [True]
+
+
 def test_los_hooks_leen_datos_con_bom_igual_que_sin_bom(server):
     """Los hooks solo leen (no apartan ficheros); un UTF-8 con BOM no debe dejarlos sin contexto."""
     _poblar(server)
