@@ -12,7 +12,6 @@ import os
 import sqlite3
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -69,12 +68,12 @@ def avisos_narrativa() -> list[str]:
 
 
 @pytest.fixture()
-def arrancar(monkeypatch):
+def arrancar(monkeypatch, carpeta_temporal):
     """Crea una carpeta de datos con 3 experiencias, la corrompe y arranca el servidor sobre ella."""
     cwd = os.getcwd()
 
     def _arrancar(corromper=None, scores=SCORES, n: int = 3):
-        data = Path(tempfile.mkdtemp(prefix="agixmcp-sqlite-"))
+        data = carpeta_temporal.crear("agixmcp-sqlite-")
         monkeypatch.setenv("AGIX_MCP_DATA", str(data))
         monkeypatch.syspath_prepend(str(ROOT))
         _crear_bd(data, n)
@@ -85,7 +84,9 @@ def arrancar(monkeypatch):
         antes = _filas_crudas(data)
         sys.modules.pop("server", None)
         storage.problems.clear()
-        return importlib.import_module("server"), data, antes
+        mod = importlib.import_module("server")
+        carpeta_temporal.soltar(mod)
+        return mod, data, antes
 
     yield _arrancar
     os.chdir(cwd)

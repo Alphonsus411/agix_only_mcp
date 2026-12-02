@@ -75,12 +75,12 @@ def texto(r) -> str:
 
 
 @pytest.fixture()
-def arrancar(monkeypatch):
+def arrancar(monkeypatch, carpeta_temporal):
     """Prepara una carpeta de datos (con la función dada) y arranca el servidor sobre ella."""
     cwd = os.getcwd()
 
     def _arrancar(preparar=None, antes_de_importar=None):
-        data = Path(tempfile.mkdtemp(prefix="agixmcp-dbfile-"))
+        data = carpeta_temporal.crear("agixmcp-dbfile-")
         monkeypatch.setenv("AGIX_MCP_DATA", str(data))
         monkeypatch.syspath_prepend(str(ROOT))
         if preparar:
@@ -89,7 +89,9 @@ def arrancar(monkeypatch):
             antes_de_importar(monkeypatch)
         sys.modules.pop("server", None)
         storage.problems.clear()
-        return importlib.import_module("server"), data
+        mod = importlib.import_module("server")
+        carpeta_temporal.soltar(mod)
+        return mod, data
 
     yield _arrancar
     os.chdir(cwd)
