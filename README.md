@@ -102,10 +102,15 @@ cuenta como repetición de la que queda y una retirada por obsoleta deja de cont
     del resumen en vez de omitirlo en silencio; no aparta ni repara nada (eso lo hace el servidor).
   - `prompt` (UserPromptSubmit): hasta 3 episodios, decisiones o entradas narrativas que comparten
     al menos 2 palabras clave (sin tildes) con el mensaje.
-  - Para activarlos: `.venv\Scripts\python hooks\install_hooks.py` (fusiona solo la clave `hooks`
-    en `~/.claude/settings.json`, con copia `settings.json.bak-agix`; idempotente; `--dry-run` para
-    ver el resultado y `--uninstall` para quitarlos). O añade a mano el bloque de
-    `hooks/settings-snippet.json`. Se cargan en las sesiones nuevas.
+- **`hooks/agix_stop.py`** (Stop): registra en la Qualia global los turnos que modificaron algo
+  (como mucho uno por minuto). Importa el servidor (~1,3 s), así que se instala con `"async": true`:
+  corre en segundo plano y no retrasa el fin del turno. Con `claude -p`, Claude Code corta los
+  hooks en segundo plano al salir, así que el último turno puede quedar sin registrar.
+- Para activar los tres hooks: `.venv\Scripts\python hooks\install_hooks.py` (fusiona solo la
+  clave `hooks` en `~/.claude/settings.json`, con copia `settings.json.bak-agix`; idempotente;
+  `--dry-run` para ver el resultado y `--uninstall` para quitarlos). O añade a mano el bloque de
+  `hooks/settings-snippet.json`. Se cargan en las sesiones nuevas; si ya estaban instalados,
+  reinstalar actualiza la entrada de Stop.
 - **`skill/agix/SKILL.md`**: cuándo usar cada herramienta (consultar al empezar, verificar al razonar,
   registrar al terminar, qué no registrar). Instalación: copiar la carpeta a `~/.claude/skills/agix/`.
 

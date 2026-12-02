@@ -28,7 +28,8 @@
           {
             "type": "command",
             "command": "\"C:/Users/adolfo.gonzalez.MARKETING/PycharmProjects/agix-mcp/.venv/Scripts/python.exe\" \"C:/Users/adolfo.gonzalez.MARKETING/PycharmProjects/agix-mcp/hooks/agix_stop.py\"",
-            "timeout": 30
+            "timeout": 30,
+            "async": true
           }
         ]
       }
