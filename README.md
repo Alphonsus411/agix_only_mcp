@@ -97,7 +97,9 @@ cuenta como repetición de la que queda y una retirada por obsoleta deja de cont
 - **`hooks/agix_context.py`**: solo lee `~/.agix-mcp` (no importa agix, ~150 ms) y no imprime nada
   si no hay datos útiles.
   - `session` (SessionStart): identidad, tono de Qualia, coherencia, errores repetidos, últimas
-    lecciones, valores/metas de la autonarrativa.
+    lecciones, valores/metas de la autonarrativa. Si un archivo de datos existe pero no se puede
+    leer (JSON roto o con otra forma, `autonarrativa.db` dañada u ocupada), lo dice al principio
+    del resumen en vez de omitirlo en silencio; no aparta ni repara nada (eso lo hace el servidor).
   - `prompt` (UserPromptSubmit): hasta 3 episodios, decisiones o entradas narrativas que comparten
     al menos 2 palabras clave (sin tildes) con el mensaje.
   - Para activarlos: `.venv\Scripts\python hooks\install_hooks.py` (fusiona solo la clave `hooks`

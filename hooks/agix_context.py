@@ -7,8 +7,10 @@ Uso (lo invoca Claude Code; recibe el JSON del evento por stdin):
 Solo LEE los ficheros de datos del servidor, de la memoria que corresponde al proyecto de la
 sesión (memory_scope.py: .agix.json, AGIX_MCP_DATA o ~/.agix-mcp); no importa agix,
 así que es rápido y no interfiere con el servidor MCP en marcha. Si no hay nada útil que
-decir, no imprime nada. Cualquier error se silencia: un hook de contexto nunca debe
-bloquear una sesión ni un prompt.
+decir, no imprime nada. Un hook de contexto nunca debe bloquear una sesión ni un prompt, así
+que los errores no se propagan; pero un archivo de datos que existe y no se puede leer (JSON
+roto, base SQLite dañada u ocupada) no se calla: al empezar la sesión se avisa de que el
+resumen sale sin esos datos. El hook no aparta ni repara nada: eso lo hace el servidor.
 """
 from __future__ import annotations
 
@@ -30,6 +32,8 @@ DATA_DIR = Path(os.environ.get("AGIX_MCP_DATA") or memory_scope.base_dir())
 SCOPE: memory_scope.Scope | None = None
 QUALIA_DIR: Path | None = None  # carpeta de la Qualia global; se fija en main()
 MAX_CHARS = 1500
+# Archivos de datos que existen pero no se pudieron leer en esta ejecución (se avisa en SessionStart).
+PROBLEMS: list[str] = []
 STOPWORDS = {
     "para", "pero", "como", "esto", "esta", "este", "estos", "estas", "porque", "cuando", "donde",
     "sobre", "entre", "desde", "hasta", "tambien", "puedes", "quiero", "hacer", "haz", "algo",
@@ -51,27 +55,56 @@ def _tokens(text: str) -> set[str]:
     return {t for t in re.findall(r"\w+", _norm(text)) if len(t) >= 4 and t not in STOPWORDS}
 
 
-def _json(name: str):
-    path = DATA_DIR / name
+def _problem(text: str) -> None:
+    if text not in PROBLEMS:  # el mismo archivo se lee más de una vez por ejecución
+        PROBLEMS.append(text)
+
+
+def _read_json(path: Path):
+    """Contenido de un JSON, o None si no existe. Si existe y no se puede leer, lo anota."""
     if not path.exists():
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))  # tolera BOM
-    except Exception:
-        return None
+    except UnicodeDecodeError:
+        why = "no es UTF-8 válido"
+    except ValueError as exc:
+        why = f"JSON roto: {exc.msg}" if isinstance(exc, json.JSONDecodeError) else "JSON roto"
+    except OSError as exc:
+        why = f"no se pudo abrir: {exc.strerror or type(exc).__name__}"
+    _problem(f"{path.name} no se pudo leer ({why})")
+    return None
+
+
+def _json(name: str):
+    return _read_json(DATA_DIR / name)
+
+
+def _records(name: str, key: str) -> list[dict]:
+    """Lista `key` de un JSON objeto. Un JSON legible pero con otra forma también se avisa: antes
+    rompía el resumen entero sin decir nada."""
+    data = _json(name)
+    if data is None:
+        return []
+    items = data.get(key, []) if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        _problem(f"{name} no tiene el formato esperado (falta la lista «{key}»)")
+        return []
+    return [item for item in items if isinstance(item, dict)]
 
 
 def _episodes() -> list[dict]:
-    data = _json("memoria.json") or {}
-    return list(data.get("experiencias", []))
+    return _records("memoria.json", "experiencias")
 
 
 def _decisions() -> list[dict]:
-    data = _json("metacognicion.json") or {}
-    return list(data.get("decisions", []))
+    return _records("metacognicion.json", "decisions")
 
 
 def _cur() -> dict:
+    # curation.load() devuelve marcas vacías si el archivo está roto, y entonces reaparecerían
+    # lecciones retiradas sin que nadie lo sepa: se comprueba antes para poder avisar.
+    _read_json(DATA_DIR / curation.FILE)
     return curation.load(DATA_DIR)
 
 
@@ -98,7 +131,12 @@ def _narrative_rows() -> list[tuple[str, dict]]:
             rows = conn.execute("SELECT id, text, metadata FROM experiences ORDER BY id").fetchall()
         finally:
             conn.close()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        detail = str(exc) or type(exc).__name__
+        if any(w in detail.lower() for w in ("locked", "busy")):
+            _problem(f"{db.name} estaba ocupada y no se pudo leer ({detail})")
+        else:
+            _problem(f"{db.name} no se pudo leer ({detail})")
         return []
     cur = _cur()
     out = []
@@ -132,13 +170,10 @@ def _is_review_summary(meta: dict) -> bool:
 
 def _qualia_tone() -> tuple[str | None, dict]:
     # Qualia es global para todo el PC: se lee de su carpeta, no de la del proyecto.
-    path = (QUALIA_DIR or DATA_DIR) / "qualia_estado.json"
-    try:
-        state = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
-    except Exception:
-        state = {}
-    for exp in state.get("experiencias", []):
-        if exp.get("entrada") == "emociones":
+    state = _read_json((QUALIA_DIR or DATA_DIR) / "qualia_estado.json")
+    experiences = state.get("experiencias") if isinstance(state, dict) else None
+    for exp in experiences if isinstance(experiences, list) else []:
+        if isinstance(exp, dict) and exp.get("entrada") == "emociones":
             try:
                 emotions = json.loads(exp.get("resultado") or "{}")
             except ValueError:
@@ -168,8 +203,10 @@ def _times(n: int) -> str:
 
 def session_context() -> str:
     lines: list[str] = []
-    ident = _json("identidad.json") or {}
-    if ident:
+    ident = _json("identidad.json")
+    if ident is not None and not isinstance(ident, dict):
+        _problem("identidad.json no tiene el formato esperado (no es un objeto)")
+    if isinstance(ident, dict) and ident:
         who = f"Identidad: {ident.get('nombre', 'Claude')}"
         if ident.get("rasgos"):
             who += " (" + ", ".join(ident["rasgos"]) + ")"
@@ -224,6 +261,11 @@ def session_context() -> str:
                 if not curation.is_retired(cur, curation.episode_id(e.get("timestamp")))]
     if episodes:
         lines.append(f"Memoria episódica: {len(episodes)} episodios vigentes (consulta agix_memory_search / agix_memory_timeline).")
+
+    if PROBLEMS:
+        # Delante, para que el recorte a MAX_CHARS nunca se los lleve.
+        lines = ["Avisos: este resumen sale sin los datos que no se pudieron leer "
+                 "(revisa storage_problems en agix_memory_scope):"] + [f"- {p}." for p in PROBLEMS] + lines
 
     if not lines:
         return ""
@@ -329,6 +371,7 @@ def main(argv: list[str]) -> int:
                                   "agix_*_record se pierde al cerrar la sesión.")
         return 0
     DATA_DIR = SCOPE.data_dir
+    PROBLEMS.clear()
     try:
         if mode == "session":
             text, event = session_context(), "SessionStart"

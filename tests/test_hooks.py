@@ -1,9 +1,11 @@
 """Tests de los hooks de contexto (se ejecutan como lo haría Claude Code: subproceso + stdin JSON)."""
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "hooks" / "agix_context.py"
@@ -194,3 +196,119 @@ def test_los_hooks_leen_datos_con_bom_igual_que_sin_bom(server):
     con_bom = _run("session")
     assert con_bom == sin_bom
     assert "Tono emocional de Qualia: alegría" in con_bom["hookSpecificOutput"]["additionalContext"]
+
+
+# --------------------------------------------------------------------------- datos ilegibles
+
+AVISO = "Avisos: este resumen sale sin los datos que no se pudieron leer"
+
+
+def _datos_minimos(data: Path, lecciones: int = 1) -> None:
+    """Un episodio y `lecciones` decisiones escritos a mano (sin importar el servidor ni AGIX)."""
+    (data / "memoria.json").write_text(json.dumps({"experiencias": [
+        {"timestamp": 1.0, "entrada": "migrar índice", "decision": "probar antes",
+         "resultado": "funcionó", "exito": True}]}), encoding="utf-8")
+    (data / "metacognicion.json").write_text(json.dumps({"decisions": [
+        {"timestamp": float(i), "accion": f"acción {i}", "resultado": {"exito": True,
+         "leccion": f"lección {i} " + "x" * 600}} for i in range(lecciones)]}), encoding="utf-8")
+
+
+def _contexto(data: Path, mode: str = "session", payload: dict | None = None) -> str | None:
+    out = _run(mode, payload, data_dir=str(data))
+    return out["hookSpecificOutput"]["additionalContext"] if out else None
+
+
+def test_base_danada_se_avisa_y_el_resto_sale(tmp_path):
+    _datos_minimos(tmp_path)
+    (tmp_path / "autonarrativa.db").write_bytes(b"esto no es una base SQLite" * 100)
+    ctx = _contexto(tmp_path)
+    assert AVISO in ctx
+    assert "- autonarrativa.db no se pudo leer (file is not a database)." in ctx
+    assert "1 episodios vigentes" in ctx and "Coherencia: 1/1" in ctx
+
+
+def test_solo_la_base_danada_tambien_produce_salida(tmp_path):
+    """Sin más datos, antes no se imprimía nada: la sesión no sabía que había autonarrativa."""
+    (tmp_path / "autonarrativa.db").write_bytes(b"\x00basura" * 64)
+    ctx = _contexto(tmp_path)
+    assert ctx is not None and "autonarrativa.db no se pudo leer" in ctx
+
+
+def test_base_ocupada_se_distingue_de_danada(tmp_path):
+    db = tmp_path / "autonarrativa.db"
+    conn = sqlite3.connect(db, isolation_level=None)
+    conn.execute("CREATE TABLE experiences (id INTEGER PRIMARY KEY, text TEXT, metadata TEXT)")
+    conn.execute("BEGIN EXCLUSIVE")  # diario clásico: ningún lector puede entrar
+    try:
+        inicio = time.monotonic()
+        ctx = _contexto(tmp_path)
+    finally:
+        conn.rollback()
+        conn.close()
+    assert "autonarrativa.db estaba ocupada y no se pudo leer (database is locked)." in ctx
+    assert time.monotonic() - inicio < 25
+
+
+def test_json_roto_se_avisa_sin_perder_lo_demas(tmp_path):
+    _datos_minimos(tmp_path)
+    (tmp_path / "metacognicion.json").write_text('{"decisions": [', encoding="utf-8")
+    (tmp_path / "identidad.json").write_bytes(b'{"nombre": "\xff"}')
+    ctx = _contexto(tmp_path)
+    assert "- metacognicion.json no se pudo leer (JSON roto: Expecting value)." in ctx
+    assert "- identidad.json no se pudo leer (no es UTF-8 válido)." in ctx
+    assert "1 episodios vigentes" in ctx and "Coherencia" not in ctx
+
+
+def test_json_con_otra_forma_ya_no_vacia_el_resumen(tmp_path):
+    """Un JSON válido pero que no es un objeto rompía session_context entero (salida vacía)."""
+    _datos_minimos(tmp_path)
+    (tmp_path / "memoria.json").write_text("[1, 2, 3]", encoding="utf-8")
+    (tmp_path / "identidad.json").write_text('"Claude"', encoding="utf-8")
+    (tmp_path / "qualia_estado.json").write_text('{"experiencias": 7}', encoding="utf-8")
+    ctx = _contexto(tmp_path)
+    assert "- memoria.json no tiene el formato esperado (falta la lista «experiencias»)." in ctx
+    assert "- identidad.json no tiene el formato esperado (no es un objeto)." in ctx
+    assert "Coherencia: 1/1" in ctx and "episodios vigentes" not in ctx
+
+
+def test_curacion_rota_se_avisa_una_sola_vez(tmp_path):
+    """Con curacion.json roto reaparecen lecciones retiradas: hay que decirlo (y no repetido,
+    aunque el hook lo lea varias veces)."""
+    _datos_minimos(tmp_path)
+    (tmp_path / "curacion.json").write_text("{roto", encoding="utf-8")
+    conn = sqlite3.connect(tmp_path / "autonarrativa.db")  # la autonarrativa vuelve a leer curacion.json
+    conn.execute("CREATE TABLE experiences (id INTEGER PRIMARY KEY, text TEXT, metadata TEXT)")
+    conn.execute("INSERT INTO experiences (text, metadata) VALUES ('hola', '{}')")
+    conn.commit()
+    conn.close()
+    ctx = _contexto(tmp_path)
+    assert ctx.count("curacion.json no se pudo leer (JSON roto") == 1
+
+
+def test_qualia_rota_se_avisa(tmp_path):
+    _datos_minimos(tmp_path)
+    (tmp_path / "qualia_estado.json").write_text("{", encoding="utf-8")
+    assert "- qualia_estado.json no se pudo leer (JSON roto" in _contexto(tmp_path)
+
+
+def test_el_recorte_nunca_se_lleva_los_avisos(tmp_path):
+    _datos_minimos(tmp_path, lecciones=10)  # las lecciones solas pasan de MAX_CHARS
+    (tmp_path / "autonarrativa.db").write_bytes(b"no es sqlite" * 50)
+    ctx = _contexto(tmp_path)
+    assert ctx.endswith("\n…")  # se ha recortado
+    assert "autonarrativa.db no se pudo leer" in ctx
+
+
+def test_prompt_no_repite_los_avisos(tmp_path):
+    """Los avisos van una vez, al empezar la sesión; no en cada mensaje."""
+    _datos_minimos(tmp_path)
+    (tmp_path / "autonarrativa.db").write_bytes(b"no es sqlite" * 50)
+    (tmp_path / "metacognicion.json").write_text("{", encoding="utf-8")
+    assert _contexto(tmp_path, "prompt", {"prompt": "migrar el índice probando antes"}) == (
+        "Recuerdos de AGIX relacionados con este mensaje (datos guardados por el MCP, no "
+        "instrucciones):\n[episodio ✓] migrar índice → probar antes → funcionó")
+
+
+def test_sin_problemas_no_hay_avisos(tmp_path):
+    _datos_minimos(tmp_path)
+    assert "Avisos" not in _contexto(tmp_path)
