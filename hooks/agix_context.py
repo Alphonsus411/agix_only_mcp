@@ -34,6 +34,11 @@ QUALIA_DIR: Path | None = None  # carpeta de la Qualia global; se fija en main()
 MAX_CHARS = 1500
 # Archivos de datos que existen pero no se pudieron leer en esta ejecución (se avisa en SessionStart).
 PROBLEMS: list[str] = []
+# Espera máxima si otro proceso está escribiendo en autonarrativa.db. Una escritura del servidor dura
+# milisegundos; el valor por defecto de sqlite3 (5 s) solo servía para retrasar el inicio de la
+# sesión cuando algo retiene la base. Pasado este tiempo, el resumen sale sin la autonarrativa y
+# con el aviso de base ocupada.
+SQLITE_TIMEOUT = 0.5
 STOPWORDS = {
     "para", "pero", "como", "esto", "esta", "este", "estos", "estas", "porque", "cuando", "donde",
     "sobre", "entre", "desde", "hasta", "tambien", "puedes", "quiero", "hacer", "haz", "algo",
@@ -125,7 +130,7 @@ def _narrative_rows() -> list[tuple[str, dict]]:
     if not db.exists():
         return []
     try:
-        conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=SQLITE_TIMEOUT)
         conn.text_factory = _lenient_text  # un TEXT no UTF-8 no debe descartar las demás filas
         try:
             rows = conn.execute("SELECT id, text, metadata FROM experiences ORDER BY id").fetchall()
