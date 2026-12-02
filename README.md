@@ -162,7 +162,9 @@ Para que ninguna llamada deje el servidor colgado (antes `9**9**9 == 0`, 25 vari
 La copia de agix instalada en `.venv` lleva correcciones que **no están en el repositorio de AGIX**.
 Un `pip install --force-reinstall agix` las borraría; para reaplicarlas, usa `patches/qualia-fixes.patch`
 (rutas `src/agix/...`, pensado para aplicarse en agi_core). Originales en `patches/orig/`.
-Tests: `.venv\Scripts\python -m pytest tests -q`.
+Tests: `.venv\Scripts\python -m pytest tests -q` (la suite completa, la que pasa el CI). Mientras se
+trabaja, `-m "not slow"` deja fuera los tests que arrancan procesos reales y tarda más o menos la
+mitad; antes de un PR, la completa.
 
 - `qualia/neuro_plastic.py`: la plasticidad parte de la identidad (antes pesos a 0 → anulaba todas las
   emociones tras la primera experiencia), normaliza por filas y admite emociones nuevas.

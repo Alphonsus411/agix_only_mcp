@@ -8,6 +8,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parents[1] / "hooks" / "agix_context.py"
 
 
@@ -148,6 +150,7 @@ def _diario(data: str) -> list:
     return [e for e in estado.get("experiencias", []) if e.get("entrada") != "emociones"]
 
 
+@pytest.mark.slow
 def test_stop_registra_turnos_con_cambios():
     with tempfile.TemporaryDirectory() as data, tempfile.TemporaryDirectory() as tmp:
         _stop(data, _transcript(tmp, [("Edit", False), ("Bash", False)],
@@ -163,6 +166,7 @@ def test_stop_ignora_turnos_de_solo_lectura():
         assert _diario(data) == []
 
 
+@pytest.mark.slow
 def test_stop_limita_la_frecuencia_y_se_puede_desactivar():
     with tempfile.TemporaryDirectory() as data, tempfile.TemporaryDirectory() as tmp:
         t = _transcript(tmp, [("Write", False)])
@@ -256,6 +260,7 @@ def test_solo_la_base_danada_tambien_produce_salida(tmp_path):
     assert ctx is not None and "autonarrativa.db no se pudo leer" in ctx
 
 
+@pytest.mark.slow
 def test_base_ocupada_se_distingue_de_danada(tmp_path):
     db = tmp_path / "autonarrativa.db"
     conn = sqlite3.connect(db, isolation_level=None)

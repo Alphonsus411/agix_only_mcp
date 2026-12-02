@@ -145,6 +145,7 @@ def nashpy_prohibido(monkeypatch):
     monkeypatch.setattr(nashpy, "Game", boom)
 
 
+@pytest.mark.slow
 def test_nash_peor_caso_permitido_responde_dentro_del_margen(server):
     """Pagos todos iguales (el peor caso de nashpy), al tope: 6×7 y 1×12."""
     for f, c in ((6, 7), (7, 6), (1, 12)):

@@ -10,6 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import storage  # noqa: E402
+import pytest
+
 
 
 def _python(code: str, data_dir: Path, **popen):
@@ -26,6 +28,7 @@ def _decisions(data_dir: Path) -> list[str]:
 # --------------------------------------------------------------------------- concurrencia
 
 
+@pytest.mark.slow
 def test_dos_sesiones_no_se_pisan(tmp_path):
     """Antes: A cargaba la memoria, B registraba, A registraba y borraba lo de B."""
     a = _python("""
@@ -48,6 +51,7 @@ def test_dos_sesiones_no_se_pisan(tmp_path):
     assert out.strip() == "decision de B"  # A ve lo que B registró sin reiniciarse
 
 
+@pytest.mark.slow
 def test_registros_simultaneos_no_se_pierden_ni_comparten_id(tmp_path):
     code = """
         import sys, server
@@ -151,8 +155,6 @@ def test_el_servidor_hace_la_copia_al_arrancar(server, restart):
 
 # ------------------------------------------- bytes no UTF-8, BOM y JSON roto en read_json
 import logging  # noqa: E402
-
-import pytest  # noqa: E402
 
 BOM = b"\xef\xbb\xbf"
 

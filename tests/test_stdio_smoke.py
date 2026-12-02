@@ -25,6 +25,9 @@ from mcp.client.stdio import stdio_client
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Arranca servidores reales (~1-3 s cada uno): fuera de la tanda rápida (pytest -m "not slow").
+pytestmark = pytest.mark.slow
+
 # Tiempos máximos generosos: solo evitan que el CI se quede colgado, no miden rendimiento.
 ARRANQUE_MAX = 120.0     # initialize
 LLAMADA_MAX = 60.0       # cada petición

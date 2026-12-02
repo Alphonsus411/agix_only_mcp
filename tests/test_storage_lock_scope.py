@@ -199,6 +199,7 @@ def mundo_con(server, tmp_path) -> World:
 
 # ================================================================== 3.1 llamada pura lenta
 
+@pytest.mark.slow
 def test_una_llamada_pura_lenta_no_impide_arrancar_ni_usar_la_memoria_a_otra_sesion(server, tmp_path, monkeypatch):
     import nashpy
     w = mundo_con(server, tmp_path)
@@ -230,6 +231,7 @@ def test_una_llamada_pura_lenta_no_impide_arrancar_ni_usar_la_memoria_a_otra_ses
     assert not hilo.is_alive() and "e" not in out, out
 
 
+@pytest.mark.slow
 def test_dentro_de_una_sesion_las_llamadas_siguen_ejecutandose_de_una_en_una(server, monkeypatch):
     """No se introduce paralelismo dentro de la sesión: harmony espera a que acabe la llamada lenta
     (decisión pendiente de consulta; ver EVIDENCIAS)."""
@@ -261,6 +263,7 @@ def test_dentro_de_una_sesion_las_llamadas_siguen_ejecutandose_de_una_en_una(ser
 
 # ================================================================== 3.2 solo lectura
 
+@pytest.mark.slow
 def test_una_herramienta_de_solo_lectura_en_memoria_no_retiene_el_bloqueo(server, tmp_path, monkeypatch):
     w = mundo_con(server, tmp_path)
     server.agix_memory_record("semilla", "d", "o", True)
@@ -288,6 +291,7 @@ def test_una_herramienta_de_solo_lectura_en_memoria_no_retiene_el_bloqueo(server
 
 # ================================================================== 3.3 escritura: sigue siendo exclusiva
 
+@pytest.mark.slow
 def test_una_herramienta_que_escribe_retiene_el_bloqueo_y_otra_sesion_recibe_el_error_transitorio(
         server, tmp_path, monkeypatch):
     w = mundo_con(server, tmp_path)
@@ -320,6 +324,7 @@ def test_una_herramienta_que_escribe_retiene_el_bloqueo_y_otra_sesion_recibe_el_
 
 # ================================================================== 3.4 consistencia
 
+@pytest.mark.slow
 def test_dos_procesos_que_escriben_a_la_vez_dejan_la_memoria_consistente(tmp_path):
     w = World(tmp_path)
     code = """
@@ -380,6 +385,7 @@ print("DONE", flush=True)
 """
 
 
+@pytest.mark.slow
 def test_el_servidor_arranca_con_el_bloqueo_ocupado_y_completa_el_arranque_despues(tmp_path):
     w = World(tmp_path)
     try:
@@ -414,6 +420,7 @@ def test_el_servidor_arranca_con_el_bloqueo_ocupado_y_completa_el_arranque_despu
     assert sorted(e["entrada"] for e in memoria(w.data)) == ["tras liberar"]
 
 
+@pytest.mark.slow
 def test_el_servidor_arranca_con_la_qualia_global_ocupada_y_la_prepara_despues(tmp_path):
     w = World(tmp_path, with_data=False)  # sin AGIX_MCP_DATA: Qualia global en AGIX_MCP_HOME/qualia
     qualia = w.agix_home / "qualia"
@@ -457,6 +464,7 @@ def test_el_servidor_arranca_con_la_qualia_global_ocupada_y_la_prepara_despues(t
     assert (qualia / "qualia_config.json").is_file()  # la preparación aplazada de la Qualia se hizo
 
 
+@pytest.mark.slow
 def test_el_arranque_sin_bloqueo_ocupado_no_aplaza_nada(tmp_path):
     w = World(tmp_path)
     try:
@@ -470,6 +478,7 @@ def test_el_arranque_sin_bloqueo_ocupado_no_aplaza_nada(tmp_path):
         w.close()
 
 
+@pytest.mark.slow
 def test_storage_lock_lee_el_plazo_al_llamar(tmp_path):
     """El plazo por defecto ya no se fija al definir la función: cambiar storage.LOCK_TIMEOUT surte efecto."""
     w = World(tmp_path)

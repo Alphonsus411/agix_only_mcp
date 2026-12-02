@@ -51,6 +51,7 @@ def test_simulate_rechaza_lo_que_colgaba(server, kwargs, match):
         server.agix_simulate_agent(**kwargs)
 
 
+@pytest.mark.slow
 def test_simulate_peor_caso_permitido_es_rapido(server):
     t = time.time()
     server.agix_simulate_agent(observations=100, actions=20, episodes=1000, max_steps=100, seed=1)

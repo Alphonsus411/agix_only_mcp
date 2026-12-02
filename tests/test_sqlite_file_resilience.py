@@ -131,6 +131,7 @@ def test_base_con_bytes_basura_se_aparta_y_se_restaura_la_ultima_copia_valida(ar
     assert not list(data.glob("*.restaurando.tmp"))
 
 
+@pytest.mark.slow
 def test_base_truncada_se_restaura_igual(arrancar):
     def preparar(data):
         _crear_bd(data / "autonarrativa.db", [f"entrada{i} " + "x" * 400 for i in range(300)])
