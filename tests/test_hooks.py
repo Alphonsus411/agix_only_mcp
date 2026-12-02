@@ -33,8 +33,8 @@ def _poblar(server):
                                 goals=["estabilidad"])
 
 
-def test_sin_datos_no_imprime_nada():
-    vacio = tempfile.mkdtemp(prefix="agix-hook-empty-")
+def test_sin_datos_no_imprime_nada(carpeta_temporal):
+    vacio = str(carpeta_temporal.crear("agix-hook-empty-"))
     assert _run("session", data_dir=vacio) is None
     assert _run("prompt", {"prompt": "despliega la búsqueda"}, data_dir=vacio) is None
 
