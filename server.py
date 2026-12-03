@@ -127,43 +127,20 @@ with contextlib.redirect_stdout(sys.stderr):
 from mcp.server.mcpserver import MCPServer
 
 INSTRUCTIONS = """\
-Herramientas de AGIX (framework de Adolfo González) para apoyar el razonamiento.
-- agix_logic_infer: encadenamiento hacia delante con variables; úsalo para comprobar
-  deducciones (transitividad, reglas de negocio, dependencias) en vez de hacerlas de cabeza.
-- agix_verify_expression: satisfacibilidad de expresiones (dominio pequeño, por defecto -1..1).
-- agix_fuzzy_infer: decisiones con lógica difusa (riesgo, prioridad, confianza).
-- agix_nash_equilibria: equilibrios de Nash de juegos bimatriciales.
-- agix_memory_*: memoria persistente de experiencias entre sesiones (decisión, resultado, lección).
-- agix_memory_timeline / agix_memory_narrative: línea temporal y resumen narrativo de los episodios.
-- agix_narrative_*: autonarrativa persistente (experiencias con valores, metas y afectos), modelo de
-  sí mismo y evaluación de si una acción encaja con esa identidad.
-- agix_decision_record / agix_decision_review / agix_metacognition_state: metacognición persistente;
-  registra decisiones con su resultado y lección, revisa aciertos/errores y detecta errores repetidos.
-- agix_resolve_internal_conflict: delibera entre hipótesis según su peso y el resultado y el tono de
-  los episodios que las respaldan (un recuerdo de fracaso resta).
-- agix_identity_define / agix_identity_event: identidad sintética persistente (nombre, origen,
-  atributos, rasgos, hitos). agix_identity_portrait: autorretrato que une identidad, Qualia,
-  autonarrativa y metacognición.
-- agix_ontology_*: grafo persistente de conceptos, atributos y relaciones.
-- agix_ethics_judge / agix_intention_evaluate / agix_meta_evaluate / agix_goal_register:
-  evaluación ética e intencional; requieren que traduzcas el plan a puntuaciones 0..1. Incluye el
-  riesgo ("risk") cuando lo haya: penaliza; y un no_dano < 0.3 veta la acción aunque el resto sea alto.
-- agix_emotion_update: cálculo puntual de un estado PAD.
-- agix_qualia_experience / _state / _configure: espíritu Qualia persistente entre sesiones, con
-  personalidad, atenuación, plasticidad hebbiana, RNN que predice el siguiente estado y modos
-  (euforia/desconexión). Es uno solo para todo el PC, compartido por todos los proyectos
-  (~/.agix-mcp/qualia); el resto de la memoria sigue aislada por proyecto. Un reset de Qualia
-  afecta a todos los proyectos.
-- agix_cognitive_cycle: ciclo completo percepción → emoción → ética → control → reflexión;
-  aborta acciones con ética < 0.6 (con veto por daño y penalización por riesgo).
-- agix_aesthetic_decide: elegir entre opciones por armonía; agix_dream_record / agix_dreams_recent:
-  banco de sueños persistente.
-- agix_fagi_index, agix_harmony, agix_simulate_agent: métricas y simulación de agentes.
-Las puntuaciones éticas/afectivas son heurísticas: tómalas como una segunda opinión, no como verdad.
-- agix_memory_scope: qué memoria usa este proyecto (global, propia del proyecto o desactivada).
-- agix_memory_retire / agix_memory_duplicates / agix_memory_merge / agix_lesson_correct: curación
-  sin borrar nada; retira lo obsoleto (con motivo), fusiona duplicados (revisa cada grupo) y
-  corrige el texto de una lección errónea o no verificada.
+Herramientas de AGIX (framework de Adolfo González) para apoyar el razonamiento y recordar entre
+sesiones. Cada herramienta explica en su descripción cómo usarla; aquí, solo lo que cruza varias.
+- Comprueba en vez de deducir de cabeza: agix_logic_infer (deducciones con variables:
+  transitividad, reglas, dependencias), agix_verify_expression, agix_fuzzy_infer y
+  agix_nash_equilibria.
+- Memoria persistente de este proyecto (agix_memory_scope dice cuál): episodios, decisiones con su
+  lección, autonarrativa, identidad y ontología. Registra lo que merezca recordarse; lo obsoleto o
+  erróneo se retira, se fusiona o se corrige (agix_memory_retire / _merge, agix_lesson_correct), y
+  nunca se borra.
+- Ética, intención y afecto (agix_ethics_judge, agix_cognitive_cycle…): traduce el plan a
+  puntuaciones 0..1, incluye "risk" cuando lo haya y recuerda que no_dano < 0.3 veta. Son
+  heurísticas: una segunda opinión, no la verdad.
+- Qualia (agix_qualia_*) es un único espíritu para todo el PC: un reset o un cambio de
+  configuración afecta a todos los proyectos.
 """
 INSTRUCTIONS += f"Memoria activa en esta sesión: {SCOPE.describe()}."
 if not SCOPE.enabled:

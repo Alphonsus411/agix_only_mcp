@@ -6,9 +6,11 @@ recibe. Si una herramienta nueva o un cambio no caben en los topes, se acorta la
 se revisa el tope a propósito, no por accidente.
 """
 import inspect
+import re
 
 TOPE_POR_HERRAMIENTA = 600
 TOPE_TOTAL = 14_000  # 13.514 al fijarlo (antes, 17.539)
+TOPE_INSTRUCCIONES = 1_400  # 1.066 al fijarlo (antes, 3.132), más la línea de la memoria activa
 
 
 def _descripciones(server) -> dict[str, str]:
@@ -29,3 +31,18 @@ def test_todas_tienen_descripcion_y_sin_sangria(server):
     for nombre, descripcion in _descripciones(server).items():
         assert len(descripcion) >= 40, nombre
         assert descripcion == inspect.cleandoc(descripcion), nombre
+
+def test_las_instrucciones_no_repiten_el_catalogo(server):
+    """Las instrucciones del servidor solo llevan lo que cruza varias herramientas: el catálogo ya
+    llega con la lista de herramientas."""
+    assert len(server.INSTRUCTIONS) <= TOPE_INSTRUCCIONES
+
+
+def test_las_instrucciones_solo_nombran_herramientas_que_existen(server):
+    """Un nombre que ya no existe (renombrada o quitada) confundiría a Claude."""
+    nombres = set(_descripciones(server))
+    for mencion in set(re.findall(r"agix_[a-z_]+", server.INSTRUCTIONS)):
+        if mencion.endswith("_"):  # prefijo, p. ej. agix_qualia_*
+            assert any(n.startswith(mencion) for n in nombres), mencion
+        else:
+            assert mencion in nombres, mencion
