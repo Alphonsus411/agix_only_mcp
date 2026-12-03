@@ -299,6 +299,35 @@ def test_una_escritura_breve_no_deja_sin_autonarrativa(tmp_path, monkeypatch):
     assert [(t, m["values"]) for t, m in filas] == [("hola", ["calma"])]
 
 
+def test_base_danada_a_mitad_conserva_lo_leido_y_lo_avisa(tmp_path, monkeypatch):
+    """Si la base falla en mitad de la lectura, las entradas leídas antes del error se usan (con
+    fetchall() se perdían todas) y el aviso dice que el resumen va incompleto."""
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import agix_context
+
+    db = tmp_path / "autonarrativa.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE experiences (id INTEGER PRIMARY KEY, text TEXT, metadata TEXT)")
+    for i in range(200):
+        conn.execute("INSERT INTO experiences (text, metadata) VALUES (?, ?)",
+                     (f"entrada {i} " + "x" * 400, json.dumps({"values": [f"valor {i}"]})))
+    conn.commit()
+    pagina, paginas = (conn.execute(f"PRAGMA {p}").fetchone()[0] for p in ("page_size", "page_count"))
+    conn.close()
+    datos = bytearray(db.read_bytes())
+    datos[(paginas - 1) * pagina:] = b"\xff" * pagina  # la última hoja de la tabla, ilegible
+    db.write_bytes(bytes(datos))
+
+    monkeypatch.setattr(agix_context, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(agix_context, "PROBLEMS", [])
+    filas = agix_context._narrative_rows()
+    assert 0 < len(filas) < 200
+    assert filas[0] == ("entrada 0 " + "x" * 400, {"values": ["valor 0"], "goals": []})
+    assert agix_context.PROBLEMS == [
+        f"autonarrativa.db solo se pudo leer en parte ({len(filas)} entradas antes del error: "
+        "database disk image is malformed)"]
+
+
 def test_json_roto_se_avisa_sin_perder_lo_demas(tmp_path):
     _datos_minimos(tmp_path)
     (tmp_path / "metacognicion.json").write_text('{"decisions": [', encoding="utf-8")
