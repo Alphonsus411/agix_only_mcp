@@ -1,6 +1,8 @@
 """El caché de esquemas de herramientas de conftest.py (_esquemas_de_herramientas_una_vez_por_sesion)
 no cambia lo que registra el servidor: mismas herramientas, mismos esquemas que generaría el SDK,
 y cada reimportación con sus propias funciones."""
+import inspect
+
 from mcp.server.mcpserver.tools.base import Tool
 
 N_HERRAMIENTAS = 42  # el catálogo exacto está en test_stdio_smoke.py
@@ -32,6 +34,7 @@ def test_esquemas_identicos_a_los_del_sdk_y_funciones_de_esta_importacion(
             esperado = generar(Tool, tool.fn)
             # El servidor quita los "title" del esquema (test_tool_schemas.py); el resto, igual.
             esperado.parameters = server._schema_without_titles(esperado.parameters)
+            esperado.description = inspect.cleandoc(esperado.description)  # test_tool_descriptions.py
             assert _publico(tool) == _publico(esperado), name
     # Una entrada por herramienta: las reimportaciones reutilizan, no añaden.
     assert len(cache) == N_HERRAMIENTAS

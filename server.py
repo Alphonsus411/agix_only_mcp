@@ -194,6 +194,7 @@ server = MCPServer(name="agix", version="1.0.0", instructions=INSTRUCTIONS)
 # lanza cada herramienta síncrona en un hilo, y sin este candado las "none" se solaparían con
 # las demás. Es una decisión pendiente de consulta; ver EVIDENCIAS (sección 63).
 import functools as _functools  # noqa: E402
+import inspect as _inspect  # noqa: E402
 import threading as _thr  # noqa: E402
 
 TOOL_STORAGE: dict[str, str] = {
@@ -251,6 +252,10 @@ def _tool(*args, **kwargs):
         tool = server._tool_manager.get_tool(call.__name__)
         if tool is not None:
             tool.parameters = _schema_without_titles(tool.parameters)
+            # El SDK publica el docstring tal cual, con la sangría de cada línea (~850 caracteres
+            # de espacios en toda la lista de herramientas): se quita, como hace help().
+            if tool.description:
+                tool.description = _inspect.cleandoc(tool.description)
         return call
 
     return decorate
@@ -968,10 +973,10 @@ def agix_logic_infer(
     """Encadenamiento hacia delante hasta punto fijo, con variables y explicación.
 
     facts: hechos base, p. ej. ["padre(ana,juan)", "padre(juan,maria)"].
-    rules: reglas "cond1, cond2 -> conclusion"; las variables empiezan por mayúscula o '?',
-        '_' es comodín y "no p(X)" es negación por fallo. Ej.: "padre(X,Y), padre(Y,Z) -> abuelo(X,Z)".
-    transitive / symmetric: nombres de predicados binarios con esa propiedad (atajo de reglas).
-    query: patrón opcional para filtrar el resultado, p. ej. "abuelo(ana, Q)".
+    rules: "cond1, cond2 -> conclusion"; variables con mayúscula o '?', '_' comodín, "no p(X)"
+        negación por fallo. Ej.: "padre(X,Y), padre(Y,Z) -> abuelo(X,Z)".
+    transitive / symmetric: predicados binarios con esa propiedad.
+    query: patrón opcional para filtrar, p. ej. "abuelo(ana, Q)".
     Devuelve los hechos derivados con la regla y la sustitución que los produjo.
     """
     base = set()
@@ -1037,14 +1042,15 @@ def agix_logic_infer(
 
 @server.tool()
 def agix_memory_scope() -> dict:
-    """Qué memoria de AGIX usa esta sesión y por qué, sus copias de seguridad diarias (backups/)
-    y los problemas de almacenamiento detectados (p. ej. un archivo corrupto apartado).
+    """Qué memoria de AGIX usa esta sesión y por qué, sus copias diarias y los problemas de
+    almacenamiento detectados (storage_problems).
 
-    Cada proyecto puede tener memoria propia con un archivo .agix.json en su carpeta (o en una
-    superior): {"memoria": "nombre"} usa ~/.agix-mcp/proyectos/nombre, {"memoria": "global"} la
-    global y {"memoria": "off"} ninguna. Sin archivo, memoria propia de la raíz del proyecto
-    (carpeta con .git) en ~/.agix-mcp/proyectos/. AGIX_MCP_DATA manda sobre todo.
+    La memoria se elige con un .agix.json en la carpeta del proyecto o una superior:
+    {"memoria": "nombre" | "global" | "off"}. Sin archivo, cada proyecto (raíz con .git) tiene la
+    suya. AGIX_MCP_DATA manda sobre todo.
     """
+    # Detalles: "nombre" usa ~/.agix-mcp/proyectos/nombre; "global", ~/.agix-mcp; la memoria
+    # automática de cada proyecto vive en ~/.agix-mcp/proyectos/. Las copias diarias, en backups/.
     backups = DATA_DIR / storage.BACKUP_DIR
     return {
         "memory": SCOPE.name,
@@ -1537,14 +1543,15 @@ def agix_narrative_self(top: int = 10) -> dict:
 def agix_narrative_evaluate_action(action: str, commit: bool = False) -> dict:
     """Evalúa si una acción encaja con la identidad narrativa (valores, metas, afectos).
 
-    compatibility = palabras con contenido de la acción (sin palabras vacías) que coinciden con
-        valores/metas/afectos ÷ palabras con contenido distintas. Es una medida léxica: una
-        frase hecha de palabras clave puntúa alto aunque no describa una acción; léase junto a
-        matched / unmatched.
-    commit: False (por defecto) solo evalúa, sin cambiar nada. True aplica el efecto de AGIX
-        (planning_score +0.1 por meta tocada o −0.05; motivation_score igual con los afectos)
-        y lo persiste: úsalo cuando la acción se lleva a cabo, no para consultar.
+    compatibility es léxica: proporción de palabras de la acción que coinciden con valores, metas
+    o afectos; léase junto a matched / unmatched.
+    commit: False (por defecto) solo consulta. True aplica y guarda el efecto en la planificación
+    y la motivación: úsalo cuando la acción se lleva a cabo.
     """
+    # Detalles: compatibility = palabras con contenido de la acción (sin palabras vacías) que
+    # coinciden ÷ palabras con contenido distintas; una frase hecha de palabras clave puntúa alto
+    # aunque no describa una acción. commit=True aplica el efecto de AGIX: planning_score +0.1 por
+    # meta tocada o −0.05, y motivation_score igual con los afectos.
     sm = _narrative.self_model
     known = {_norm(k): k for k in list(sm.values) + list(sm.goals) + list(sm.affective_states)}
     words = [w for w in re.findall(r"\w+", _norm(action)) if len(w) > 2 and w not in _STOPWORDS]
@@ -1686,20 +1693,20 @@ def _check_framework_config(kind: str, cfg: dict, index: int) -> None:
 
 @server.tool()
 def agix_ethics_judge(action: dict[str, float], frameworks: list[dict] | None = None) -> dict:
-    """Evalúa una acción con uno o varios marcos éticos de AGIX.
+    """Evalúa una acción con los marcos éticos de AGIX (eco, utilitarista, deontológico, virtud).
 
-    action: puntuaciones 0..1, p. ej. {"pro_vida": 0.8, "no_dano": 0.9, "respeto": 0.7, "risk": 0.2}.
-        EcoEthics usa pro_vida / no_dano / respeto, veta si no_dano < 0.3 y penaliza el riesgo
-        (× 1 − 0.5·risk). Los demás marcos aceptan claves libres, pero el riesgo ("risk"/"riesgo")
-        les llega como coste: se convierte en "seguridad" = 1 − risk. "impact" no es ni bueno ni
-        malo: solo lo ignora. Los valores se recortan a [0, 1] y las claves se aceptan sin tildes.
-    frameworks: lista de {"type": "eco|utilitarian|deontological|virtue", ...config}
-        utilitarian: {"weights": {clave: peso}}; deontological: {"rules": {clave: minimo}};
-        virtue: {"virtues": [claves]}. Por defecto: los cuatro con su configuración básica
-        (deontológico: cada clave ≥ 0.6, incluida la seguridad).
-    Etiquetas (límites inclusivos, como el umbral de decisión): justo ≥ 0.85, aceptable ≥ 0.6,
-    cuestionable ≥ 0.4, nocivo. warnings: claves ausentes o desconocidas, recortes, veto y riesgo.
+    action: puntuaciones 0..1, p. ej. {"pro_vida": 0.8, "no_dano": 0.9, "respeto": 0.7, "risk": 0.2};
+        "risk" cuenta como coste. EcoEthics veta si no_dano < 0.3.
+    frameworks: [{"type": "eco|utilitarian|deontological|virtue", ...}]; utilitarian: weights,
+        deontological: rules {clave: mínimo}, virtue: virtues [claves]. Por defecto, los cuatro.
+    Etiquetas: justo ≥ 0.85, aceptable ≥ 0.6, cuestionable ≥ 0.4, nocivo; warnings explica recortes,
+    veto y claves desconocidas.
     """
+    # Detalles (fuera de la descripción que recibe Claude): EcoEthics usa pro_vida / no_dano /
+    # respeto y penaliza el riesgo (× 1 − 0.5·risk); los demás marcos reciben el riesgo
+    # ("risk"/"riesgo") como "seguridad" = 1 − risk. "impact" se ignora (no es ni bueno ni malo).
+    # Los valores se recortan a [0, 1] y las claves se aceptan sin tildes. Deontológico por
+    # defecto: cada clave ≥ 0.6, incluida la seguridad. Límites de etiqueta inclusivos.
     generic = _generic_action(action)
     specs = frameworks or [{"type": "eco"}, {"type": "utilitarian"},
                            {"type": "deontological", "rules": {k: 0.6 for k in generic}},
@@ -1922,18 +1929,17 @@ def _group_rate(rows: list[dict], key: str) -> dict:
 
 @server.tool()
 def agix_decision_review(max_items: int = 20, store_in_narrative: bool = False) -> dict:
-    """Revisa las últimas decisiones (DecisionReviewer de AGIX) y extrae lecciones.
+    """Revisa las decisiones vigentes y extrae lecciones: aciertos y errores, lecciones registradas,
+    acierto por acción y por meta, y repeated_errors (acciones que han fallado ≥ 2 veces en todo el
+    historial, contando las fusionadas). Las retiradas o fusionadas no aparecen como decisiones.
 
-    Además del análisis de AGIX (aciertos, errores, tono emocional, resumen), devuelve las lecciones
-    reales registradas, el acierto por acción y por meta, y las acciones que fallan repetidamente.
-    store_in_narrative: guarda además el resumen en la autonarrativa. Por defecto no: el resumen
-        repite lecciones que ya están en las decisiones y, acumulado, solo añadía ruido. Úsalo
-        para revisiones que marquen un hito.
-    Solo revisa las decisiones vigentes: las retiradas o fusionadas (agix_memory_retire /
-    agix_memory_merge) no aparecen, y las lecciones consolidadas sustituyen a la original.
-    repeated_errors: acciones que han fallado ≥ 2 veces en todo el historial (como el hook de
-    inicio); cuentan las fusionadas, que son repeticiones de la que queda, y no las obsoletas.
+    store_in_narrative: guarda también el resumen en la autonarrativa; solo para revisiones que
+        marquen un hito (si no, repite lecciones y añade ruido).
     """
+    # Detalles: el análisis es el DecisionReviewer de AGIX (aciertos, errores, tono emocional,
+    # resumen). Las lecciones consolidadas (agix_memory_merge) sustituyen a la original.
+    # repeated_errors usa el mismo criterio que el hook de inicio: cuentan las fusionadas, que son
+    # repeticiones de la que queda, y no las obsoletas.
     if store_in_narrative:
         _require_narrative()
     full = _metacog.logic.registro_reflexivo
@@ -2021,13 +2027,13 @@ def _curable_entries() -> dict[str, dict]:
 def agix_memory_retire(ids: list[str], reason: str = "", restore: bool = False) -> dict:
     """Retira (o restaura) lecciones y recuerdos obsoletos o erróneos, sin borrarlos.
 
-    ids: identificadores que devuelven las demás herramientas ("id" / "entry_id"):
-        "e:<timestamp>" episodio, "d:<timestamp>" decisión, "n:<id>" autonarrativa.
-    reason: por qué ya no vale (obligatorio al retirar), p. ej. "el fallo se corrigió en 4fab2eb".
-    Una entrada retirada deja de salir en búsquedas, revisiones y hooks, pero sigue en el
-    historial (agix_memory_timeline con include_retired) y en la coherencia. restore=True la
-    vuelve a activar (también deshace una fusión de esa entrada).
+    ids: los "id" / "entry_id" de las demás herramientas ("e:…" episodio, "d:…" decisión, "n:…"
+    autonarrativa). reason: obligatorio al retirar, p. ej. "el fallo se corrigió en 4fab2eb".
+    Lo retirado deja de salir en búsquedas, revisiones y hooks, pero sigue en el historial.
+    restore=True lo reactiva (también deshace una fusión).
     """
+    # Detalles: lo retirado sigue en agix_memory_timeline con include_retired y cuenta para la
+    # coherencia.
     if not ids:
         raise InputError("Indica al menos un id")
     _reject_narrative_ids(ids)
@@ -2056,12 +2062,12 @@ def agix_memory_retire(ids: list[str], reason: str = "", restore: bool = False) 
 def agix_memory_duplicates(threshold: float = 0.6, kinds: list[str] | None = None) -> dict:
     """Busca recuerdos y lecciones duplicados (solo consulta; no cambia nada).
 
-    Compara las entradas vigentes del mismo tipo (episodios, decisiones, autonarrativa) por las
-    palabras que comparten (Jaccard, sin tildes ni palabras vacías). Solo agrupa entradas con el
-    mismo resultado: un fallo y un acierto parecidos cuentan cosas distintas.
-    threshold: similitud mínima 0..1 (0.6 por defecto; más bajo = más candidatos y más dudosos).
-    kinds: ["e", "d", "n"] por defecto todos. Para fusionar un grupo: agix_memory_merge.
+    Compara entradas vigentes del mismo tipo y resultado por las palabras que comparten.
+    threshold: similitud mínima 0..1 (más bajo = más candidatos y más dudosos).
+    kinds: subconjunto de ["e", "d", "n"]; por defecto, todos. Para fusionar: agix_memory_merge.
     """
+    # Detalles: similitud de Jaccard sin tildes ni palabras vacías. Solo agrupa entradas con el
+    # mismo resultado: un fallo y un acierto parecidos cuentan cosas distintas.
     if not 0 < threshold <= 1:
         raise InputError("threshold debe estar entre 0 (excluido) y 1")
     kinds = kinds or list(curation.KINDS)
@@ -2084,12 +2090,13 @@ def agix_memory_duplicates(threshold: float = 0.6, kinds: list[str] | None = Non
 def agix_memory_merge(keep: str, merge: list[str], lesson: str | None = None) -> dict:
     """Fusiona duplicados en una sola entrada, sin borrar nada.
 
-    keep: id de la entrada que queda (suele ser la más reciente); merge: ids que se fusionan en
-    ella (mismo tipo: episodio, decisión o autonarrativa). Las fusionadas dejan de mostrarse y la
-    que queda cuenta sus repeticiones ("repeats"); para los errores repetidos siguen contando.
-    lesson: texto consolidado opcional que sustituye a la lección de `keep` (solo decisiones);
-        la original se conserva. Se deshace con agix_memory_retire(ids, restore=True).
+    keep: id de la que queda (suele ser la más reciente); merge: ids del mismo tipo que se
+    fusionan en ella. Las fusionadas dejan de mostrarse y la que queda cuenta sus repeticiones.
+    lesson: lección consolidada opcional para `keep` (solo decisiones; la original se conserva).
+    Se deshace con agix_memory_retire(ids, restore=True).
     """
+    # Detalles: la que queda guarda las repeticiones en "repeats"; para los errores repetidos las
+    # fusionadas siguen contando.
     _reject_narrative_ids([keep, *merge])
     entries = _curable_entries()
     merge = [m for m in dict.fromkeys(merge) if m != keep]
@@ -2119,12 +2126,12 @@ def agix_memory_merge(keep: str, merge: list[str], lesson: str | None = None) ->
 def agix_lesson_correct(id: str, lesson: str | None, reason: str) -> dict:
     """Corrige el texto de la lección de una decisión sin perder la original.
 
-    Para lecciones parcialmente erróneas o que afirman algo no verificado (si toda la decisión
-    está obsoleta, mejor agix_memory_retire). id: "d:<timestamp>" (lo devuelven la revisión y
-    agix_metacognition_state). lesson: el texto corregido; None vuelve a la original.
-    reason: por qué se corrige (obligatorio). La original sigue en metacognicion.json y cada
-    cambio queda anotado; la lección corregida es la que muestran la revisión y los hooks.
+    Para lecciones en parte erróneas o no verificadas; si toda la decisión está obsoleta, mejor
+    agix_memory_retire. id: "d:<timestamp>". lesson: texto corregido (None vuelve a la original).
+    reason: obligatorio. La corregida es la que muestran la revisión y los hooks.
     """
+    # Detalles: el id lo devuelven la revisión y agix_metacognition_state. La original sigue en
+    # metacognicion.json y cada cambio queda anotado.
     if curation.kind(id) != "d":
         raise InputError("Solo se corrigen lecciones de decisiones (d:...); un episodio "
                          "obsoleto se retira con agix_memory_retire")
@@ -2167,15 +2174,16 @@ def _memory_evidence(memory: str | None) -> dict:
 def agix_resolve_internal_conflict(hypotheses: list[dict], threshold: float = 0.1) -> dict:
     """Delibera entre voces internas apoyándose en la memoria episódica.
 
-    hypotheses: [{"text": str, "weight": 0..1, "memory": str opcional}, ...]
-    "memory" se busca en la situación y la decisión de los episodios registrados (no en el
-    resultado, que puede mencionar la alternativa que sí funcionó). Cada voz puntúa
-        peso + 0.2·resultado + 0.1·tono
-    resultado = (aciertos − fallos) / episodios coincidentes ∈ [-1, 1]: un recuerdo de fracaso resta.
-    tono = placer medio registrado en esos episodios ∈ [-1, 1].
-    Sin episodios coincidentes la voz queda con su peso. resolved: la ventaja de la ganadora sobre
-    la segunda es al menos 'threshold'; si no, el conflicto sigue abierto (gana por poco).
+    hypotheses: [{"text": str, "weight": 0..1, "memory": str opcional}, ...]. "memory" se busca en
+    los episodios registrados: los aciertos coincidentes suman a la voz, los fallos restan y el
+    tono registrado la matiza; sin coincidencias queda con su peso.
+    resolved: la ganadora supera a la segunda en al menos threshold; si no, el conflicto sigue
+    abierto.
     """
+    # Detalles: "memory" se busca en la situación y la decisión de cada episodio, no en el
+    # resultado (que puede mencionar la alternativa que sí funcionó). Puntuación de cada voz:
+    # peso + 0.2·resultado + 0.1·tono, con resultado = (aciertos − fallos) / episodios coincidentes
+    # ∈ [-1, 1] y tono = placer medio registrado en esos episodios ∈ [-1, 1].
     if len(hypotheses) < 2:
         raise InputError("Se necesitan al menos dos hipótesis")
     # Antes (MetaReflectionEngine): el tono PAD era el de un simulador nuevo (siempre 0) y común a
@@ -2338,17 +2346,14 @@ def agix_qualia_configure(
     reset: bool = False,
     modes: str | None = None,
 ) -> dict:
-    """Configura el espíritu Qualia.
+    """Configura el espíritu Qualia, que es global: los cambios afectan a todos los proyectos.
 
-    decay: factor de atenuación (0..1]; 1.0 = las emociones no decaen. Se aplica al momento.
-    plasticity: activa/desactiva la plasticidad hebbiana. Se aplica al momento.
-    modes: criterio de euforia/desconexión: "balance" (positivas vs negativas, con histéresis;
-        experimental) o "suma" (criterio original de AGIX). Se aplica al momento.
-    name, optimism, introversion, energy (0..1): identidad y personalidad; solo se aplican al
-        renacer el espíritu, así que requieren reset=True.
-    reset: borra emociones, diario y modelos aprendidos y crea un espíritu nuevo con la configuración.
-        Qualia es global: el reset y los cambios de configuración afectan a todos los proyectos.
+    decay en (0..1] (1 = sin atenuación), plasticity (hebbiana) y modes ("balance" | "suma") se
+    aplican al momento. name, optimism, introversion y energy (0..1) solo se aplican al renacer el
+    espíritu: requieren reset=True, que borra emociones, diario y modelos aprendidos.
     """
+    # Detalles: modes decide el criterio de euforia/desconexión: "balance" compara emociones
+    # positivas y negativas con histéresis (experimental); "suma" es el criterio original de AGIX.
     with storage.lock(QUALIA_DIR):
         _sync_qualia()
         return _qualia_configure(decay, plasticity, name, optimism, introversion, energy, reset, modes)
@@ -2397,17 +2402,18 @@ def _qualia_configure(decay, plasticity, name, optimism, introversion, energy, r
 
 @server.tool()
 def agix_cognitive_cycle(inputs: dict[str, float], reset: bool = False) -> dict:
-    """Ejecuta un ciclo cognitivo completo de AGIX (SyntheticLoop):
-    percepción → atención → emoción PAD → juicio ético → control (o aborto) → metarreflexión.
+    """Ejecuta un ciclo cognitivo de AGIX (SyntheticLoop): percepción, atención, emoción PAD, juicio
+    ético, control (o aborto) y metarreflexión.
 
-    inputs: señales 0..1. Claves con efecto ético/emocional: pro_vida, no_dano, respeto, risk, impact;
-        se aceptan otras como contexto. Si la ética da < 0.6 la acción se aborta.
-    reset: reinicia el bucle (estado PAD, modelo propio y memoria narrativa acumulados).
-    El estado PAD es una media móvil entre ciclos de la misma sesión: 50 % el ánimo anterior y
-    50 % el impulso de las entradas del ciclo (el primer ciclo toma el impulso entero).
-    coherence: proporción de acciones de la sesión del bucle que superaron el juicio ético.
-    No hay entorno que dé recompensa, así que no se devuelve puntuación de la acción.
+    inputs: señales 0..1; pro_vida, no_dano, respeto, risk e impact afectan a la ética y la emoción,
+        otras claves van como contexto. Si la ética da < 0.6, la acción se aborta.
+    reset: reinicia el bucle. El estado PAD se acumula entre ciclos de la sesión; coherence es la
+    proporción de acciones que superaron el juicio ético.
     """
+    # Detalles: el estado PAD es una media móvil entre ciclos de la misma sesión: 50 % el ánimo
+    # anterior y 50 % el impulso de las entradas (el primer ciclo toma el impulso entero). reset
+    # reinicia también el modelo propio y la memoria narrativa del bucle. No hay entorno que dé
+    # recompensa, así que no se devuelve puntuación de la acción.
     global _loop
     if reset or _loop is None:
         _loop = SyntheticLoop(SensorMap())
@@ -2438,14 +2444,15 @@ def agix_cognitive_cycle(inputs: dict[str, float], reset: bool = False) -> dict:
 
 @server.tool()
 def agix_aesthetic_decide(options: list[dict]) -> dict:
-    """Elige entre opciones por armonía (QualiaSpiritCore + AestheticEngine).
+    """Elige entre opciones por armonía estética (AestheticEngine de AGIX).
 
     options: [{"nombre": "A", "simetría": 0..1, "coherencia": 0..1, "emotividad": 0..1}, ...]
-    (también se aceptan "simetria" sin tilde). Pesos: simetría 0.7, coherencia 0.8, emotividad 0.9.
-    Devuelve la elegida, su explicación, la puntuación y categoría de cada opción y el afecto de
-    la decisión: la intensidad es la puntuación de la elegida, y la emoción (gozo, serenidad o
-    tristeza según la categoría) es la de esta decisión, sin arrastrar las anteriores.
+    (se acepta "simetria"). Devuelve la elegida con su explicación, la puntuación y categoría de
+    cada opción y el afecto de la decisión.
     """
+    # Detalles: QualiaSpiritCore + AestheticEngine. Pesos: simetría 0.7, coherencia 0.8,
+    # emotividad 0.9. El afecto es el de esta decisión, sin arrastrar las anteriores: intensidad =
+    # puntuación de la elegida; emoción = gozo, serenidad o tristeza según su categoría.
     if not options:
         raise InputError("Se necesita al menos una opción")
     norm = []
