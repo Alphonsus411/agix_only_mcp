@@ -29,7 +29,10 @@ def test_esquemas_identicos_a_los_del_sdk_y_funciones_de_esta_importacion(
         for name, tool in tools.items():
             # La función registrada es la de esta importación (no la de una anterior).
             assert tool.fn is getattr(server, name), name
-            assert _publico(tool) == _publico(generar(Tool, tool.fn)), name
+            esperado = generar(Tool, tool.fn)
+            # El servidor quita los "title" del esquema (test_tool_schemas.py); el resto, igual.
+            esperado.parameters = server._schema_without_titles(esperado.parameters)
+            assert _publico(tool) == _publico(esperado), name
     # Una entrada por herramienta: las reimportaciones reutilizan, no añaden.
     assert len(cache) == N_HERRAMIENTAS
 
