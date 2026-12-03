@@ -248,9 +248,41 @@ def _tool(*args, **kwargs):
                 raise error from exc
 
         register(call)
+        tool = server._tool_manager.get_tool(call.__name__)
+        if tool is not None:
+            tool.parameters = _schema_without_titles(tool.parameters)
         return call
 
     return decorate
+
+
+# Claves de JSON Schema cuyo valor son datos (no subesquemas): un "title" ahí dentro es contenido.
+_SCHEMA_DATA_KEYS = frozenset({"default", "const", "enum", "examples"})
+# Claves cuyo valor es un diccionario {nombre: subesquema}: los nombres no se tocan.
+_SCHEMA_NAMED_KEYS = frozenset({"properties", "patternProperties", "$defs", "definitions"})
+
+
+def _schema_without_titles(schema: Any) -> Any:
+    """Quita los "title" que pydantic pone en el esquema de cada herramienta ("Facts", "Rules",
+    "agix_logic_inferArguments"…): repiten el nombre del parámetro, solo son una anotación y
+    ocupaban ~4.000 de los ~35.000 caracteres que Claude recibe en cada sesión con la lista de
+    herramientas. La validación de los argumentos la hace pydantic en el servidor y no cambia.
+    Un parámetro que se llame "title" se conserva."""
+    if isinstance(schema, list):
+        return [_schema_without_titles(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    result = {}
+    for key, value in schema.items():
+        if key == "title":
+            continue
+        if key in _SCHEMA_DATA_KEYS:
+            result[key] = value
+        elif key in _SCHEMA_NAMED_KEYS and isinstance(value, dict):
+            result[key] = {name: _schema_without_titles(sub) for name, sub in value.items()}
+        else:
+            result[key] = _schema_without_titles(value)
+    return result
 
 
 server.tool = _tool
