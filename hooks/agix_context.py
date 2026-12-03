@@ -132,8 +132,18 @@ def _narrative_rows() -> list[tuple[str, dict]]:
     try:
         conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=SQLITE_TIMEOUT)
         conn.text_factory = _lenient_text  # un TEXT no UTF-8 no debe descartar las demás filas
+        rows = []
         try:
-            rows = conn.execute("SELECT id, text, metadata FROM experiences ORDER BY id").fetchall()
+            # Fila a fila: si la base está dañada a mitad, se conservan las leídas antes del error
+            # (con fetchall() se perdían todas) y se avisa de que el resumen va incompleto.
+            try:
+                for row in conn.execute("SELECT id, text, metadata FROM experiences ORDER BY id"):
+                    rows.append(row)
+            except sqlite3.Error as exc:
+                if not rows:
+                    raise
+                _problem(f"{db.name} solo se pudo leer en parte ({len(rows)} entradas antes del "
+                         f"error: {str(exc) or type(exc).__name__})")
         finally:
             conn.close()
     except sqlite3.Error as exc:
