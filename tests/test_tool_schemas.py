@@ -25,7 +25,7 @@ def _titulos(schema, ruta="") -> list[str]:
 
 def test_ninguna_herramienta_publica_titulos_en_su_esquema(server):
     tools = server.server._tool_manager.list_tools()
-    assert len(tools) == 42
+    assert len(tools) == 43
     con_titulos = {t.name: _titulos(t.parameters) for t in tools if _titulos(t.parameters)}
     assert con_titulos == {}
 
@@ -39,7 +39,7 @@ def test_solo_se_quitan_los_titulos(server):
         original = generar(Tool, tool.fn).parameters
         quitados += len(_titulos(original))
         assert tool.parameters == _sin_titulos_de_referencia(original), tool.name
-    assert quitados > 42  # el SDK sí los genera: si dejara de hacerlo, este test no probaría nada
+    assert quitados > 43  # el SDK sí los genera: si dejara de hacerlo, este test no probaría nada
 
 
 def _sin_titulos_de_referencia(schema):

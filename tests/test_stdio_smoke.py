@@ -42,8 +42,9 @@ HERRAMIENTAS = frozenset({
     "agix_meta_evaluate", "agix_metacognition_state", "agix_narrative_evaluate_action",
     "agix_narrative_query", "agix_narrative_self", "agix_narrative_store", "agix_nash_equilibria",
     "agix_ontology_add",
-    "agix_ontology_query", "agix_qualia_configure", "agix_qualia_experience", "agix_qualia_state",
-    "agix_resolve_internal_conflict", "agix_simulate_agent", "agix_verify_expression",
+    "agix_ontology_query", "agix_outcome_update", "agix_qualia_configure", "agix_qualia_experience",
+    "agix_qualia_state", "agix_resolve_internal_conflict", "agix_simulate_agent",
+    "agix_verify_expression",
 })
 
 _IGNORADAS = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".idea", "node_modules"}

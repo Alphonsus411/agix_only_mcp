@@ -5,7 +5,11 @@ AGIX (memoria.json, metacognicion.json, autonarrativa.db) no cambie:
 
     {"retired": {id: {"reason": str, "at": iso, "merged_into": id | null}},
      "lessons": {id: "lección consolidada o corregida"},
-     "corrections": {id: [{"at", "from", "to", "reason"}]}}   # historial de cambios de lección
+     "corrections": {id: [{"at", "field", "from", "to", "reason"}]}}   # historial de cambios
+
+"corrections" anota cada cambio con su campo: "lesson" (texto de la lección de una decisión),
+"success" (resultado de una decisión o un episodio; null = pendiente) y "outcome" (texto del
+resultado de un episodio). Las entradas antiguas, sin "field", son cambios de lección.
 
 Identificadores: "e:<timestamp>" episodio, "d:<timestamp>" decisión, "n:<id>" autonarrativa.
 
@@ -26,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 FILE = "curacion.json"
+PENDING_MARK = "⏳"  # resultado aún desconocido
 KINDS = {"e": "episodio", "d": "decisión", "n": "autonarrativa"}
 _STOP = {
     "para", "pero", "como", "esto", "esta", "este", "estos", "estas", "porque", "cuando", "donde",
@@ -131,6 +136,12 @@ def restore(cur: dict, entry_id: str) -> bool:
     return cur["retired"].pop(entry_id, None) is not None
 
 
+def add_correction(cur: dict, entry_id: str, field: str, old, new, reason: str | None) -> None:
+    """Anota un cambio en "corrections": qué campo, el valor anterior y el nuevo, y por qué."""
+    cur["corrections"].setdefault(entry_id, []).append(
+        {"at": _now(), "field": field, "from": old, "to": new, "reason": reason})
+
+
 def set_lesson(cur: dict, entry_id: str, text: str | None, reason: str | None = None) -> None:
     """Sustituye el texto de la lección (la original se conserva en los datos de AGIX).
     Con text=None vuelve a la original. Cada cambio queda anotado en "corrections"."""
@@ -139,8 +150,23 @@ def set_lesson(cur: dict, entry_id: str, text: str | None, reason: str | None = 
         cur["lessons"][entry_id] = text
     else:
         cur["lessons"].pop(entry_id, None)
-    cur["corrections"].setdefault(entry_id, []).append(
-        {"at": _now(), "from": previous, "to": text, "reason": reason})
+    add_correction(cur, entry_id, "lesson", previous, text, reason)
+
+
+# --------------------------------------------------------------------------- resultado pendiente
+
+
+def is_pending(result) -> bool:
+    """Un resultado con "exito": null está pendiente: aún no se sabe si salió bien. Sin la clave
+    (registros antiguos o resultados de otras herramientas) cuenta como fallo, como en AGIX."""
+    return isinstance(result, dict) and "exito" in result and result["exito"] is None
+
+
+def rate(successes: int, errors: int, digits: int = 3) -> float | None:
+    """Proporción de aciertos entre los que tienen resultado; None si no hay ninguno. Las
+    pendientes no entran: ni en el numerador ni en el denominador."""
+    total = successes + errors
+    return round(successes / total, digits) if total else None
 
 
 # --------------------------------------------------------------------------- duplicados
