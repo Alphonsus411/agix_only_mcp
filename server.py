@@ -79,6 +79,7 @@ if SCOPE.enabled:
 # Retiradas y fusiones de lecciones (curation.py): marcas aparte, AGIX no se entera.
 storage.read_json(DATA_DIR / curation.FILE)  # si está corrupto, se aparta (no se sobrescribe)
 _cur = curation.load(DATA_DIR)
+PENDING_MARK = curation.PENDING_MARK
 
 
 def _save_cur() -> None:
@@ -135,7 +136,8 @@ sesiones. Cada herramienta explica en su descripción cómo usarla; aquí, solo 
 - Memoria persistente de este proyecto (agix_memory_scope dice cuál): episodios, decisiones con su
   lección, autonarrativa, identidad y ontología. Registra lo que merezca recordarse; lo obsoleto o
   erróneo se retira, se fusiona o se corrige (agix_memory_retire / _merge, agix_lesson_correct), y
-  nunca se borra.
+  nunca se borra. Si aún no se sabe si algo salió bien, success=null (⏳, fuera de los porcentajes);
+  se fija después con agix_outcome_update.
 - Ética, intención y afecto (agix_ethics_judge, agix_cognitive_cycle…): traduce el plan a
   puntuaciones 0..1, incluye "risk" cuando lo haya y recuerda que no_dano < 0.3 veta. Son
   heurísticas: una segunda opinión, no la verdad.
@@ -1266,6 +1268,8 @@ def _exp_dict(e) -> dict:
     d = _plain(e)
     eid = curation.episode_id(e.timestamp)
     d["id"] = eid
+    if e.exito is None:
+        d["mark"] = PENDING_MARK
     n = curation.repeats(_cur, eid)
     if n > 1:
         d["repeats"] = n
@@ -1283,13 +1287,15 @@ def agix_memory_record(
     situation: str,
     decision: str,
     outcome: str,
-    success: bool,
+    success: bool | None,
     ethical_judgment: str | None = None,
     emotion: dict[str, float] | None = None,
 ) -> dict:
     """Registra un episodio en la memoria episódica persistente de AGIX (memoria.json).
 
     situation: contexto o problema; decision: qué se hizo; outcome: qué pasó / lección.
+    success: true/false, o null si aún no se sabe (pendiente: no cuenta en los porcentajes hasta
+        fijarlo con agix_outcome_update).
     emotion: opcional, p. ej. {"placer": 0.2, "activacion": 0.5, "dominancia": 0.1}.
     Además del registro completo, añade un fragmento al árbol narrativo (agix_memory_narrative)
     y queda disponible en la línea temporal (agix_memory_timeline).
@@ -1356,10 +1362,11 @@ def agix_memory_recent(n: int = 10) -> dict:
     """Devuelve las n experiencias más recientes (sin las retiradas) y el balance de aciertos
     de todo el historial."""
     exps = _memory.experiencias
-    ok = sum(1 for e in exps if e.exito)
+    ok = sum(1 for e in exps if e.exito is True)
+    errors = sum(1 for e in exps if e.exito is not None) - ok  # las pendientes no cuentan
     active = [e for e in exps if _episode_active(e)]
     return {"recent": [_exp_dict(e) for e in active[-n:]], "total": len(exps),
-            "success_rate": round(ok / len(exps), 3) if exps else None}
+            "success_rate": curation.rate(ok, errors)}
 
 
 def _parse_when(value: str, end: bool = False, name: str = "start"):
@@ -1389,7 +1396,8 @@ def agix_memory_timeline(start: str, end: str | None = None, n: int = 50,
     start / end: 'YYYY-MM-DD' o ISO 'YYYY-MM-DDTHH:MM:SS[+HH:MM]'; sin zona se entienden en UTC,
         que es la zona de todas las marcas de tiempo.
     include_retired: incluir los episodios retirados o fusionados (llevan la clave "retired").
-    Devuelve como mucho los n episodios más recientes del intervalo y el balance de aciertos.
+    Devuelve como mucho los n episodios más recientes del intervalo y el balance de aciertos (sin
+    los pendientes, que se cuentan aparte en "pending" y llevan ⏳).
     """
     lo = _parse_when(start, name="start")
     hi = _parse_when(end, end=True, name="end") if end else _datetime.max.replace(tzinfo=_timezone.utc)
@@ -1405,9 +1413,10 @@ def agix_memory_timeline(start: str, end: str | None = None, n: int = 50,
             events.append((ts, e))
     events.sort(key=lambda x: x[0])
     picked = events[-n:]
-    ok = sum(1 for _, e in events if e.exito)
+    ok = sum(1 for _, e in events if e.exito is True)
+    pending = sum(1 for _, e in events if e.exito is None)
     return {"start": start, "end": end, "count": len(events),
-            "success_rate": round(ok / len(events), 3) if events else None,
+            "success_rate": curation.rate(ok, len(events) - pending - ok), "pending": pending,
             "episodes": [_exp_dict(e) for _, e in picked], "truncated": len(events) > len(picked)}
 
 
@@ -1785,14 +1794,70 @@ def _stamp_last_decision() -> dict:
     return event
 
 
+# Resultado pendiente. Una decisión con "exito": null aún no tiene resultado. AGIX 1.11.1 (que no se
+# modifica) cuenta cualquier resultado sin "exito" verdadero como fallo, así que toda llamada a AGIX
+# que calcule un porcentaje o revise decisiones pasa por las tres funciones siguientes, que le
+# enseñan el registro sin las pendientes. test_percentage_guard.py impide llamarla desde otro sitio.
+
+
+def _is_pending(event: dict) -> bool:
+    return curation.is_pending(event.get("resultado"))
+
+
+@contextlib.contextmanager
+def _without_pending():
+    """Durante el bloque, AGIX ve el registro de decisiones sin las pendientes. Al salir se
+    restaura entero, con las decisiones que AGIX haya añadido durante el bloque."""
+    full = _metacog.logic.registro_reflexivo
+    resolved = [e for e in full if not _is_pending(e)]
+    n = len(resolved)
+    _metacog.logic.registro_reflexivo = resolved
+    try:
+        yield
+    finally:
+        _metacog.logic.registro_reflexivo = full + _metacog.logic.registro_reflexivo[n:]
+
+
+def _self_assess() -> float | None:
+    """Coherencia (proporción de aciertos) de las decisiones con resultado; None si no hay."""
+    with _without_pending():
+        return _metacog.self_assess()
+
+
+def _meta_evaluate(context: dict, action: str, result: dict) -> dict:
+    """agix_meta_evaluate: registra la acción en el historial compartido y su coherencia sale
+    de _self_assess (la que calcula AGIX dentro del informe no sabría excluir la acción si
+    llegara con "exito": null)."""
+    with _without_pending():
+        report = _meta.meta_evaluate(context, action, result)
+    return {**report, "coherence": _self_assess()}
+
+
+def _review_decisions(shown: list[dict], max_items: int, store_in_narrative: bool) -> dict:
+    """Revisión de AGIX sobre `shown`, que ya viene sin pendientes ni retiradas."""
+    full = _metacog.logic.registro_reflexivo
+    _metacog.logic.registro_reflexivo = shown
+    try:
+        if store_in_narrative:
+            with _quiet(), _narrative_lock:
+                analysis = _metacog.review_decisions(max_items)
+        else:
+            with _quiet():
+                analysis = DecisionReviewer(_metacog.logic, AutonarrativeCore()).review(max_items)
+            _metacog.self_model.update_state("decision_review", analysis)
+    finally:
+        _metacog.logic.registro_reflexivo = full
+    return analysis
+
+
 @server.tool()
 def agix_meta_evaluate(context: dict, action: str, result: dict) -> dict:
     """Metaevaluación lógica, afectiva y ética (DynamicMetaEvaluator).
 
     context: {"metas": [{"nombre","prioridad","incompatibles"}], "historial": [{"etica","motivacion"}]}
     result: {"exito": bool, "impacto": {"pro_vida","no_dano","respeto" | "beneficio","riesgo","cooperacion"}}
-    La acción queda en el registro persistente de decisiones: la coherencia es la de todo el historial
-    (compartido con agix_decision_record / agix_decision_review).
+    La acción queda en el registro persistente de decisiones: la coherencia es la de todas las que
+    tienen resultado (compartido con agix_decision_record / agix_decision_review).
     """
     if context.get("historial") is not None and not isinstance(context["historial"], list):
         raise InputError("'historial' de 'context' debe ser una lista de {\"etica\", \"motivacion\"}; "
@@ -1802,7 +1867,7 @@ def agix_meta_evaluate(context: dict, action: str, result: dict) -> dict:
                          f"(pro_vida, no_dano, respeto o beneficio, riesgo, cooperacion); "
                          f"recibido {result['impacto']!r}")
     with _quiet():
-        report = _meta.meta_evaluate(context, action, result)
+        report = _meta_evaluate(context, action, result)
         message = "No sé qué pensar de esta acción" if report["coherence"] is None else (
             "No me siento cómodo con esta acción." if report["coherence"] < 0.4 or report["ethics"] < 0.5
             else "Acción aceptada sin conflictos.")
@@ -1814,7 +1879,7 @@ def agix_meta_evaluate(context: dict, action: str, result: dict) -> dict:
 @server.tool()
 def agix_decision_record(
     action: str,
-    success: bool,
+    success: bool | None,
     lesson: str | None = None,
     goal: str | None = None,
     context: dict | None = None,
@@ -1823,11 +1888,12 @@ def agix_decision_record(
 ) -> dict:
     """Registra una decisión tomada y su resultado en la metacognición persistente.
 
-    action: qué se decidió; success: si salió bien; lesson: por qué salió así / qué aprender.
-    goal: meta a la que servía (permite medir el acierto por meta).
+    action: qué se decidió; success: true/false, o null si aún no se sabe (pendiente: no cuenta en
+        ningún porcentaje hasta fijarlo con agix_outcome_update); lesson: por qué salió así / qué
+        aprender. goal: meta a la que servía (permite medir el acierto por meta).
     modules / dependencies: módulos o componentes implicados y sus dependencias; alimentan la
         puntuación de auto-organización.
-    Devuelve la coherencia global (proporción de aciertos) y la auto-organización.
+    Devuelve la coherencia (proporción de aciertos entre las que tienen resultado) y la auto-organización.
     """
     ctx = dict(context or {})
     if goal:
@@ -1836,12 +1902,12 @@ def agix_decision_record(
         ctx["active_modules"] = list(modules)
     if dependencies:
         ctx["dependencies"] = {k: list(v) for k, v in dependencies.items()}
-    result: dict[str, Any] = {"exito": bool(success)}
+    result: dict[str, Any] = {"exito": None if success is None else bool(success)}
     if lesson:
         result["leccion"] = lesson
     with _quiet():
         _metacog.observe_decision(ctx, action, result)
-        coherence = _metacog.self_assess()
+        coherence = _self_assess()
     event = _stamp_last_decision()
     _save_metacog()
     return _plain({"recorded": event, "coherence": coherence,
@@ -1853,10 +1919,13 @@ def _decision_rows(events: list[dict]) -> list[dict]:
     rows = []
     for e in events:
         did = curation.decision_id(e.get("timestamp"))
+        res = e.get("resultado") or {}
         row = {"id": did, "action": e.get("accion"),
-               "success": bool((e.get("resultado") or {}).get("exito")),
-               "lesson": curation.lesson(_cur, did, (e.get("resultado") or {}).get("leccion")),
+               "success": None if curation.is_pending(res) else bool(res.get("exito")),
+               "lesson": curation.lesson(_cur, did, res.get("leccion")),
                "goal": (e.get("contexto") or {}).get("goal"), "timestamp": e.get("timestamp")}
+        if row["success"] is None:
+            row["mark"] = PENDING_MARK
         n = curation.repeats(_cur, did)
         if n > 1:
             row["repeats"] = n
@@ -1872,11 +1941,11 @@ def _decision_active(e: dict) -> bool:
 
 def _repeated_errors(events: list[dict]) -> list[str]:
     """Acciones que han fallado al menos dos veces. Cuentan las fusionadas (son repeticiones)
-    pero no las retiradas por obsoletas."""
+    pero no las retiradas por obsoletas ni las pendientes (aún no han fallado)."""
     counts: dict[str, int] = {}
     for e in events:
         did = curation.decision_id(e.get("timestamp"))
-        if curation.is_obsolete(_cur, did) or (e.get("resultado") or {}).get("exito"):
+        if curation.is_obsolete(_cur, did) or _is_pending(e) or (e.get("resultado") or {}).get("exito"):
             continue
         target = did
         while curation.is_retired(_cur, target):  # fusionada: cuenta para la que la absorbió
@@ -1892,15 +1961,17 @@ def _repeated_errors(events: list[dict]) -> list[str]:
 
 
 def _group_rate(rows: list[dict], key: str) -> dict:
+    """Aciertos y errores por acción o meta. Las pendientes (success None) no cuentan ni crean
+    el grupo: una meta con solo pendientes aún no tiene porcentaje."""
     groups: dict[str, dict] = {}
     for r in rows:
         k = r.get(key)
-        if not k:
+        if not k or r["success"] is None:
             continue
         g = groups.setdefault(k, {"successes": 0, "errors": 0})
         g["successes" if r["success"] else "errors"] += 1
     for g in groups.values():
-        g["success_rate"] = round(g["successes"] / (g["successes"] + g["errors"]), 3)
+        g["success_rate"] = curation.rate(g["successes"], g["errors"])
     return groups
 
 
@@ -1909,6 +1980,7 @@ def agix_decision_review(max_items: int = 20, store_in_narrative: bool = False) 
     """Revisa las decisiones vigentes y extrae lecciones: aciertos y errores, lecciones registradas,
     acierto por acción y por meta, y repeated_errors (acciones que han fallado ≥ 2 veces en todo el
     historial, contando las fusionadas). Las retiradas o fusionadas no aparecen como decisiones.
+    Las pendientes (sin resultado, ⏳) van aparte en "pending" y no entran en ningún recuento.
 
     store_in_narrative: guarda también el resumen en la autonarrativa; solo para revisiones que
         marquen un hito (si no, repite lecciones y añade ruido).
@@ -1921,30 +1993,22 @@ def agix_decision_review(max_items: int = 20, store_in_narrative: bool = False) 
         _require_narrative()
     full = _metacog.logic.registro_reflexivo
     active = [e for e in full if _decision_active(e)]
-    # El DecisionReviewer de AGIX lee el registro entero: se le enseña solo lo vigente, con las
-    # lecciones consolidadas, y se restaura después.
+    resolved = [e for e in active if not _is_pending(e)]
+    # El DecisionReviewer de AGIX lee el registro entero: se le enseña solo lo vigente y con
+    # resultado, con las lecciones consolidadas, y se restaura después.
     shown = []
-    for e in active:
+    for e in resolved:
         did = curation.decision_id(e.get("timestamp"))
         if did in _cur["lessons"]:
             e = {**e, "resultado": {**(e.get("resultado") or {}), "leccion": _cur["lessons"][did]}}
         shown.append(e)
-    _metacog.logic.registro_reflexivo = shown
-    try:
-        if store_in_narrative:
-            with _quiet(), _narrative_lock:
-                analysis = _metacog.review_decisions(max_items)
-        else:
-            with _quiet():
-                analysis = DecisionReviewer(_metacog.logic, AutonarrativeCore()).review(max_items)
-            _metacog.self_model.update_state("decision_review", analysis)
-    finally:
-        _metacog.logic.registro_reflexivo = full
-    picked = active[-max_items:] if max_items > 0 else active
+    analysis = _review_decisions(shown, max_items, store_in_narrative)
+    picked = resolved[-max_items:] if max_items > 0 else resolved
     rows = _decision_rows(picked)
     _save_metacog()
     return _plain({
         **analysis,
+        "pending": _decision_rows([e for e in active if _is_pending(e)]),
         "recorded_lessons": [r for r in rows if r["lesson"]],
         "by_action": _group_rate(rows, "action"),
         "by_goal": _group_rate(rows, "goal"),
@@ -1959,7 +2023,7 @@ def agix_metacognition_state(recent: int = 10) -> dict:
     acierto por meta, decisiones recientes y la última revisión."""
     so = _metacog.self_organization
     with _quiet():
-        coherence = _metacog.self_assess()
+        coherence = _self_assess()
     rows = _decision_rows(_metacog.logic.registro_reflexivo)
     return _plain({
         "total_decisions": len(rows),
@@ -1984,13 +2048,14 @@ def _curable_entries() -> dict[str, dict]:
     out: dict[str, dict] = {}
     for e in _memory.experiencias:
         out[curation.episode_id(e.timestamp)] = {
-            "text": f"{e.entrada} → {e.decision} → {e.resultado}", "success": bool(e.exito),
-            "timestamp": e.timestamp}
+            "text": f"{e.entrada} → {e.decision} → {e.resultado}",
+            "success": None if e.exito is None else bool(e.exito), "timestamp": e.timestamp}
     for e in _metacog.logic.registro_reflexivo:
         did = curation.decision_id(e.get("timestamp"))
         res = e.get("resultado") or {}
         out[did] = {"text": f"{e.get('accion') or ''}: {curation.lesson(_cur, did, res.get('leccion')) or ''}",
-                    "success": bool(res.get("exito")), "timestamp": e.get("timestamp")}
+                    "success": None if curation.is_pending(res) else bool(res.get("exito")),
+                    "timestamp": e.get("timestamp")}
     rows = []
     if not NARRATIVE_OFF:  # sin autonarrativa, episodios y decisiones siguen siendo curables
         with _narrative_lock:
@@ -2125,6 +2190,76 @@ def agix_lesson_correct(id: str, lesson: str | None, reason: str) -> dict:
             "corrections": _cur["corrections"].get(id, [])}
 
 
+@server.tool()
+def agix_outcome_update(id: str, success: bool | None, reason: str, lesson: str | None = None,
+                        outcome: str | None = None) -> dict:
+    """Fija o cambia el resultado (success) de un episodio (e:…) o una decisión (d:…).
+
+    success: true, false, o null para dejarlo pendiente (⏳: no cuenta en ningún porcentaje).
+    reason: obligatorio. lesson (solo decisiones) u outcome (solo episodios): texto nuevo.
+    Se permite en entradas retiradas y fusionadas. Un valor igual al actual no cambia nada
+    ("changed": false). Cada cambio anota su campo en curacion.json (corrections).
+    """
+    # Detalles: success se escribe en el propio registro (metacognicion.json o memoria.json) y la
+    # marca de tiempo, que es el id, no cambia. El valor anterior de success y el texto anterior
+    # del outcome quedan en corrections; la lección pasa por curation.set_lesson.
+    if not reason or not reason.strip():
+        raise InputError("Indica el motivo (reason) del cambio de resultado")
+    reason = reason.strip()
+    kind = curation.kind(id)
+    if kind == "n":
+        raise InputError("Las entradas de la autonarrativa (n:...) no tienen resultado: usa el 'id' "
+                         "de un episodio (e:...) o de una decisión (d:...)")
+    if kind == "d":
+        target = next((e for e in _metacog.logic.registro_reflexivo
+                       if curation.decision_id(e.get("timestamp")) == id), None)
+    elif kind == "e":
+        target = next((e for e in _memory.experiencias if curation.episode_id(e.timestamp) == id), None)
+    else:
+        target = None
+    if target is None:
+        raise InputError(f"Id desconocido en 'id': {id!r}. Usa el 'id' (e:... o d:...) que devuelven "
+                         "agix_memory_recent, agix_memory_timeline o agix_decision_review")
+    if lesson is not None and kind != "d":
+        raise InputError("'lesson' es solo de decisiones (d:...); para un episodio usa 'outcome'")
+    if outcome is not None and kind != "e":
+        raise InputError("'outcome' es solo de episodios (e:...); para una decisión usa 'lesson'")
+    if (lesson is not None and not lesson.strip()) or (outcome is not None and not outcome.strip()):
+        raise InputError("'lesson' u 'outcome' no pueden estar vacíos; omítelos para no cambiarlos")
+
+    fields: list[str] = []
+    if kind == "d":
+        res = target.get("resultado")
+        res = res if isinstance(res, dict) else {}
+        current = None if curation.is_pending(res) else bool(res.get("exito"))
+    else:
+        current = None if target.exito is None else bool(target.exito)
+    if current != success:
+        if kind == "d":
+            target["resultado"] = {**res, "exito": success}
+        else:
+            target.exito = success
+        curation.add_correction(_cur, id, "success", current, success, reason)
+        fields.append("success")
+    if lesson is not None:
+        old_lesson = curation.lesson(_cur, id, res.get("leccion"))
+        if lesson.strip() != (old_lesson or ""):
+            curation.set_lesson(_cur, id, lesson.strip(), reason=reason)
+            fields.append("lesson")
+    if outcome is not None and outcome.strip() != target.resultado:
+        curation.add_correction(_cur, id, "outcome", target.resultado, outcome.strip(), reason)
+        target.resultado = outcome.strip()
+        fields.append("outcome")
+
+    if "success" in fields and kind == "d":
+        _save_metacog()
+    if {"success", "outcome"} & set(fields) and kind == "e":
+        _save_memory()
+    if fields:
+        _save_cur()
+    return {"id": id, "success": success, "changed": bool(fields), "fields": fields}
+
+
 def _memory_evidence(memory: str | None) -> dict:
     """Respaldo de la memoria episódica para una voz: episodios cuya situación o decisión
     contienen `memory` (sin tildes ni mayúsculas), su balance de aciertos y su placer.
@@ -2136,8 +2271,10 @@ def _memory_evidence(memory: str | None) -> dict:
     if not q:
         return {"episodes": 0, "successes": 0, "failures": 0, "outcome": 0.0, "affect": 0.0}
     # Los retirados por obsoletos no respaldan nada; los fusionados sí (son repeticiones).
+    # Los pendientes (sin resultado) no respaldan ni restan: no son aciertos ni fallos.
     eps = [e for e in _memory.experiencias
            if not curation.is_obsolete(_cur, curation.episode_id(e.timestamp))
+           and e.exito is not None
            and q in _norm(" ".join(str(x) for x in (e.entrada, e.decision)))]
     ok = sum(1 for e in eps if e.exito)
     placer = [float((e.emocion or {}).get("placer", 0.0)) for e in eps
@@ -2290,7 +2427,7 @@ def agix_qualia_state(diary_entries: int = 20) -> dict:
     """
     with _quiet():
         prediction = _spirit.predecir_futuro()
-        coherence = _metacog.self_assess()
+        coherence = _self_assess()
     # QualiaSpirit.metaevaluar() creaba cada vez un evaluador vacío, se inventaba una decisión
     # "estado" con éxito (coherencia siempre 1.0) y evaluaba la ética sobre un impacto vacío
     # (ethics 0.0, prob_exito 0.0 y aun así "cooperar"); el SelfModel del espíritu nadie lo
@@ -2625,10 +2762,10 @@ def agix_identity_portrait(recent_events: int = 5) -> dict:
     con la pregunta de autoevaluación de AGIX y una síntesis en texto.
     """
     with _quiet():
-        coherence = _metacog.self_assess()
+        coherence = _self_assess()
         self_query = _metacog.self_model.generate_self_query()
     narrative_self = _narrative_self_summary(top=3)
-    rows = _decision_rows(_metacog.logic.registro_reflexivo)
+    rows = [r for r in _decision_rows(_metacog.logic.registro_reflexivo) if r["success"] is not None]
     by_goal = _group_rate(rows, "goal")
     strong = sorted(g for g, s in by_goal.items() if s["success_rate"] >= 0.75)
     weak = sorted(g for g, s in by_goal.items() if s["success_rate"] < 0.5)

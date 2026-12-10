@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture(scope="session", autouse=True)
 def _esquemas_de_herramientas_una_vez_por_sesion():
     """El fixture `server` reimporta server.py en cada test, y cada reimportación registraba de
-    nuevo las 42 herramientas: el SDK de MCP genera con pydantic el modelo y el esquema JSON de
+    nuevo las 43 herramientas: el SDK de MCP genera con pydantic el modelo y el esquema JSON de
     cada una (~140 ms de los ~200 que cuesta reimportar, medido en Windows). Son siempre los
     mismos, porque server.py no cambia durante la sesión: se generan una vez y en las
     reimportaciones se reutilizan, cambiando solo la función, que sí es nueva en cada una.

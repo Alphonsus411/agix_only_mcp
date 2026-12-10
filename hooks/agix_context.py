@@ -202,7 +202,8 @@ def _decision_fields(e: dict, cur: dict) -> dict:
     res = e.get("resultado") or {}
     ctx = e.get("contexto") or {}
     did = curation.decision_id(e.get("timestamp"))
-    return {"id": did, "action": e.get("accion"), "success": bool(res.get("exito")),
+    return {"id": did, "action": e.get("accion"),
+            "success": None if curation.is_pending(res) else bool(res.get("exito")),
             "lesson": curation.lesson(cur, did, res.get("leccion")), "goal": ctx.get("goal"),
             "retired": curation.is_retired(cur, did), "obsolete": curation.is_obsolete(cur, did),
             "merged_into": (cur["retired"].get(did) or {}).get("merged_into"),
@@ -211,6 +212,13 @@ def _decision_fields(e: dict, cur: dict) -> dict:
 
 def _times(n: int) -> str:
     return f" (×{n})" if n > 1 else ""
+
+
+def _mark(success) -> str:
+    """✓ acierto, ✗ fallo, ⏳ pendiente (resultado desconocido)."""
+    if success is None:
+        return curation.PENDING_MARK
+    return "✓" if success else "✗"
 
 
 # --------------------------------------------------------------------------- SessionStart
@@ -234,14 +242,21 @@ def session_context() -> str:
     cur = _cur()
     decisions = [_decision_fields(e, cur) for e in _decisions()]
     if decisions:
-        # La coherencia es la de todo el historial, como en el servidor.
-        ok = sum(d["success"] for d in decisions)
-        lines.append(f"Coherencia: {ok}/{len(decisions)} decisiones acertadas ({ok / len(decisions):.0%}).")
+        # La coherencia es la de todo el historial con resultado; las pendientes (⏳) quedan fuera.
+        resolved = [d for d in decisions if d["success"] is not None]
+        pending = [d for d in decisions if d["success"] is None and not d["retired"]]
+        if resolved:
+            ok = sum(d["success"] for d in resolved)
+            lines.append(f"Coherencia: {ok}/{len(resolved)} decisiones acertadas ({ok / len(resolved):.0%}).")
+        if pending:
+            names = "; ".join(str(d["action"]) for d in pending[-3:])
+            more = f" (+{len(pending) - 3} más)" if len(pending) > 3 else ""
+            lines.append(f"{curation.PENDING_MARK} Pendientes de resultado (fuera de la coherencia): {names}{more}.")
         # Errores repetidos: las fusionadas cuentan para la que las absorbió; las obsoletas, no.
         by_id = {d["id"]: d for d in decisions}
         failures: Counter = Counter()
         for d in decisions:
-            if d["success"] or d["obsolete"]:
+            if d["success"] is not False or d["obsolete"]:  # acertadas y pendientes no fallan
                 continue
             target, seen = d, set()
             while target["merged_into"] and target["merged_into"] in by_id and target["id"] not in seen:
@@ -255,7 +270,7 @@ def session_context() -> str:
         lessons = [d for d in decisions if d["lesson"] and not d["retired"]][-3:]
         if lessons:
             lines.append("Lecciones recientes:")
-            lines += [f"- {'✓' if d['success'] else '✗'} {d['action']}{_times(d['repeats'])}: {d['lesson']}"
+            lines += [f"- {_mark(d['success'])} {d['action']}{_times(d['repeats'])}: {d['lesson']}"
                       for d in lessons]
 
     rows = _narrative_rows()
@@ -307,7 +322,7 @@ def prompt_context(prompt: str, top: int = 3, min_matches: int = 2) -> str:
         text = f"{e.get('entrada', '')} {e.get('decision', '')} {e.get('resultado', '')}"
         n = len(query & _tokens(text))
         if n >= min_matches:
-            mark = "✓" if e.get("exito") else "✗"
+            mark = _mark(None if curation.is_pending(e) else bool(e.get("exito")))
             times = _times(curation.repeats(cur, eid))
             candidates.append((n, f"[episodio {mark}{times}] {e.get('entrada')} → {e.get('decision')} → {e.get('resultado')}"))
 
@@ -318,7 +333,7 @@ def prompt_context(prompt: str, top: int = 3, min_matches: int = 2) -> str:
         text = f"{d['action'] or ''} {d['lesson'] or ''} {d['goal'] or ''}"
         n = len(query & _tokens(text))
         if n >= min_matches:
-            mark = "✓" if d["success"] else "✗"
+            mark = _mark(d["success"])
             lesson = f" — lección: {d['lesson']}" if d["lesson"] else ""
             candidates.append((n, f"[decisión {mark}{_times(d['repeats'])}] {d['action']}{lesson}"))
 

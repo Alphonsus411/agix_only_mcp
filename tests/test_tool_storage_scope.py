@@ -35,8 +35,8 @@ LOCKED = {  # escriben, o leen disco/SQLite, o hacen leer-modificar-escribir: to
     "agix_identity_event", "agix_identity_portrait", "agix_lesson_correct", "agix_memory_duplicates",
     "agix_memory_merge", "agix_memory_record", "agix_memory_retire", "agix_memory_scope",
     "agix_meta_evaluate", "agix_narrative_evaluate_action", "agix_narrative_query",
-    "agix_narrative_self", "agix_narrative_store", "agix_ontology_add", "agix_qualia_configure",
-    "agix_qualia_experience", "agix_qualia_state",
+    "agix_narrative_self", "agix_narrative_store", "agix_ontology_add", "agix_outcome_update",
+    "agix_qualia_configure", "agix_qualia_experience", "agix_qualia_state",
 }
 
 
@@ -80,11 +80,12 @@ CICLO = {"_sync", "_sync_qualia", "_run_deferred_startup", "_startup_data", "_se
 PERSISTENCIA = re.compile(r"^_(save|load|persist|store|write)")
 # funciones de curation.py que solo operan sobre el diccionario en memoria (load y save son las únicas con disco)
 CURATION_EN_MEMORIA = {"empty", "episode_id", "decision_id", "narrative_id", "kind", "is_retired", "is_obsolete",
-                       "repeats", "lesson", "tokens", "similarity", "duplicate_groups"}
+                       "repeats", "lesson", "tokens", "similarity", "duplicate_groups",
+                       "is_pending", "rate"}  # las dos últimas, del resultado pendiente: funciones puras
 
 
 def test_cada_herramienta_esta_clasificada_exactamente_una_vez():
-    assert len(TOOLS) == 42
+    assert len(TOOLS) == 43
     assert not (NONE & READ or NONE & LOCKED or READ & LOCKED)
     assert set(TOOLS) == NONE | READ | LOCKED, (
         f"herramientas sin clasificar: {sorted(set(TOOLS) - (NONE | READ | LOCKED))}; "

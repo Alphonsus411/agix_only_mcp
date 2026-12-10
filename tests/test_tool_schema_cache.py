@@ -5,7 +5,7 @@ import inspect
 
 from mcp.server.mcpserver.tools.base import Tool
 
-N_HERRAMIENTAS = 42  # el catálogo exacto está en test_stdio_smoke.py
+N_HERRAMIENTAS = 43 # el catálogo exacto está en test_stdio_smoke.py
 
 
 def _registradas(mod) -> dict:

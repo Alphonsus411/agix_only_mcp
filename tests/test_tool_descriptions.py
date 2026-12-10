@@ -9,7 +9,7 @@ import inspect
 import re
 
 TOPE_POR_HERRAMIENTA = 600
-TOPE_TOTAL = 14_000  # 13.514 al fijarlo (antes, 17.539)
+TOPE_TOTAL = 14_500  # 14.375 con agix_outcome_update (13.514 al fijarlo en el #15, antes 17.539)
 TOPE_INSTRUCCIONES = 1_400  # 1.066 al fijarlo (antes, 3.132), más la línea de la memoria activa
 
 
