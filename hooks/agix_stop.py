@@ -130,7 +130,10 @@ def main() -> int:
         with contextlib.redirect_stdout(io.StringIO()):
             import server
 
-            server.agix_qualia_experience(event, charge, emotion)
+            # La procedencia es la memoria del payload (scope.name), no la del proceso donde se
+            # importa el servidor: pueden diferir si el cwd del proceso no es el del evento.
+            with server.qualia_origin(scope.name):
+                server.agix_qualia_experience(event, charge, emotion)
         _mark(qdir, now)
     except Exception:
         return 0
