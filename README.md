@@ -64,6 +64,20 @@ Límites: el espíritu Qualia es un único estado de ánimo y gana la última se
 la autonarrativa es SQLite (admite varias sesiones), pero el modelo de sí mismo de cada servidor
 solo incorpora lo de otras sesiones al reiniciarse.
 
+**Privacidad del diario de Qualia.** El diario es de todo el PC, pero desde cada proyecto solo se
+ve el texto de sus propias entradas: `agix_qualia_state` devuelve las demás sin texto (`event`
+nulo, `origin: "otro proyecto"`), solo con su emoción y su carga, y sin el nombre de la otra
+memoria (`diary_this_project` cuenta las propias). De qué memoria viene cada entrada lo anota
+`qualia_procedencia.json`, junto a `qualia_estado.json`: una lista paralela al diario que se escribe
+con el mismo bloqueo, se vacía con `agix_qualia_configure(reset=True)` y se crea una sola vez a
+partir del prefijo `Turno en <nombre>:` de los turnos que registra el hook (lo que no se puede
+probar queda como desconocido y se ve como ajeno). Si el archivo falta, se migra. Si la lista no
+cuadra con el diario (es más corta, más larga o ilegible), esas entradas cuentan como desconocidas y
+se avisa en el log. Solo se anonimiza la
+salida: el texto sigue guardado en disco en `qualia_estado.json`, así que esto no protege frente a
+quien lea esa carpeta. Tras actualizar, reinicia todos los servidores de agix (app de escritorio y
+otras sesiones): los que sigan con el código viejo escriben entradas sin procedencia.
+
 ## Curación: retirar lecciones y fusionar duplicados
 
 La memoria crece con cada registro. Para que lo obsoleto o repetido no se siga inyectando, hay

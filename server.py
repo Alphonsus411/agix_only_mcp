@@ -614,6 +614,7 @@ QUALIA_CONFIG = QUALIA_DIR / "qualia_config.json"
 QUALIA_STATE = "qualia_estado.json"
 QUALIA_STATE_PATH = QUALIA_DIR / QUALIA_STATE
 QUALIA_MODELS = QUALIA_DIR / "qualia_modelos.json"
+QUALIA_PROVENANCE = QUALIA_DIR / "qualia_procedencia.json"
 DREAMS_FILE = "suenos.json"
 
 
@@ -818,6 +819,121 @@ def _sync_qualia() -> None:
             _spirit = _load_spirit()
             _meta.spirit = _spirit
             _seen[QUALIA_STATE_PATH] = current
+
+
+# --- Procedencia del diario de Qualia ---------------------------------------
+# El diario de AGIX guarda (evento, emoción, carga) sin decir de qué memoria viene, y la Qualia es
+# de todo el PC. qualia_procedencia.json (en QUALIA_DIR) es una lista paralela al diario con la
+# memoria de origen de cada entrada (nombre del scope, o null si se desconoce). Se lee y escribe
+# siempre con el bloqueo de QUALIA_DIR y, tras la migración, sale del scope, nunca del texto.
+# Detalles:
+# - Migración única, si el archivo no existe: una entrada cuyo texto empieza exactamente por
+#   "Turno en <nombre>:" (formato de hooks/agix_stop.py:build_experience) es de <nombre>; el resto,
+#   desconocida. Un archivo ilegible NO vuelve a migrar (no se aparta como hace storage.read_json):
+#   sus entradas cuentan como desconocidas.
+# - Lo que falte, lo ilegible y lo de otro tipo cuentan como desconocido (anónimo, nunca "propio") y
+#   se avisa en el log; si sobra, no se sabe qué entrada es cuál y todas cuentan como desconocidas
+#   (recortar atribuiría a las nuevas la procedencia de las antiguas). Nunca rompe la herramienta.
+# - El disco no cambia: qualia_estado.json conserva el texto; solo se anonimiza la salida.
+_OTHER_PROJECT = "otro proyecto"
+_THIS_PROJECT = "este proyecto"
+_TURN_ORIGIN = re.compile(r"Turno en ([A-Za-z0-9][A-Za-z0-9_-]{0,63}):")
+_NO_FILE = object()
+_UNREADABLE = object()
+_origin_local = _thr.local()
+
+
+@contextlib.contextmanager
+def qualia_origin(name: str):
+    """Atribuye a la memoria `name` las experiencias de Qualia vividas dentro del bloque (en este
+    hilo). No es una herramienta MCP: la usa el hook Stop, que resuelve la memoria por el cwd del
+    evento y no por el del proceso donde se importa este módulo."""
+    previous = getattr(_origin_local, "name", None)
+    _origin_local.name = name
+    try:
+        yield
+    finally:
+        _origin_local.name = previous
+
+
+def _current_origin() -> str:
+    return getattr(_origin_local, "name", None) or SCOPE.name
+
+
+def _origin_from_text(text) -> str | None:
+    match = _TURN_ORIGIN.match(text) if isinstance(text, str) else None
+    return match.group(1) if match else None
+
+
+def _read_provenance():
+    """Lo que hay en el archivo: _NO_FILE, _UNREADABLE o el JSON tal cual (sin validar)."""
+    try:
+        return json.loads(QUALIA_PROVENANCE.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return _NO_FILE
+    except (OSError, ValueError) as exc:  # JSON roto, bytes que no son UTF-8 o archivo inaccesible
+        log.warning("No se pudo leer la procedencia del diario de Qualia (%s): sus entradas cuentan "
+                    "como desconocidas", exc)
+        return _UNREADABLE
+
+
+def _write_provenance(items: list) -> None:
+    try:
+        storage.write_json(QUALIA_PROVENANCE, items, indent=None)
+    except Exception as exc:  # la procedencia no debe romper la herramienta
+        log.warning("No se pudo guardar la procedencia del diario de Qualia: %s", exc)
+
+
+def _aligned_provenance(raw, size: int) -> list:
+    """La procedencia ajustada al diario: str (memoria) o None (desconocida), exactamente `size`."""
+    items: list = []
+    if isinstance(raw, list):
+        items = [x if isinstance(x, str) and x else None for x in raw]
+        if any(x is not None and not (isinstance(x, str) and x) for x in raw):
+            log.warning("La procedencia del diario de Qualia tiene elementos de otro tipo: cuentan "
+                        "como desconocidos")
+        if len(items) < size:
+            log.warning("La procedencia del diario de Qualia tiene %d entradas y el diario %d: las "
+                        "que faltan cuentan como desconocidas", len(items), size)
+        elif len(items) > size:
+            # Algo vació el diario sin pasar por el MCP (p. ej. un servidor con el código viejo hizo
+            # reset): no se sabe qué entrada es cuál, y recortar daría a las nuevas la procedencia de
+            # las antiguas (se vería el texto de otro proyecto). Todas, desconocidas.
+            log.warning("La procedencia del diario de Qualia tiene %d entradas y el diario %d: no se "
+                        "sabe cuál es cuál; todas cuentan como desconocidas", len(items), size)
+            return [None] * size
+    elif raw is not _UNREADABLE:
+        log.warning("La procedencia del diario de Qualia no es una lista (%s): sus entradas cuentan "
+                    "como desconocidas", type(raw).__name__)
+    return items + [None] * (size - len(items))
+
+
+def _qualia_provenance() -> list:
+    """Procedencia del diario actual. Con el bloqueo de QUALIA_DIR tomado y tras _sync_qualia."""
+    diary = _spirit.diario()
+    raw = _read_provenance()
+    if raw is _NO_FILE:  # migración única, a partir del texto de las entradas antiguas
+        items = [_origin_from_text(e[0] if isinstance(e, (list, tuple)) and e else None) for e in diary]
+        _write_provenance(items)
+        return items
+    return _aligned_provenance(raw, len(diary))
+
+
+def _diary_view(diary: list, provenance: list, last: int) -> tuple[list, int]:
+    """Las últimas `last` entradas en orden: completas las de esta memoria; de las demás (otra
+    memoria o desconocida) solo emoción y carga. Y cuántas del diario entero son de esta memoria."""
+    mine = SCOPE.name
+    own_total = sum(1 for origin in provenance if origin == mine)
+    pairs = list(zip(diary, provenance))
+    rows = []
+    for entry, origin in (pairs[-last:] if last > 0 else []):  # 0 o negativo: ninguna entrada
+        event, emotion, charge = (list(entry) + [None] * 3)[:3]
+        own = origin == mine
+        rows.append({"event": event if own else None, "emotion": emotion, "charge": charge,
+                     "origin": _THIS_PROJECT if own else _OTHER_PROJECT})
+    return rows, own_total
+
+
 _goals = GoalEngine()
 _dreams = DreamBank()
 DREAMS_PATH = DATA_DIR / DREAMS_FILE
@@ -2404,13 +2520,16 @@ def agix_qualia_experience(event: str, charge: float, emotion: str) -> dict:
     Aplica atenuación de emociones previas, plasticidad hebbiana y entrena online la RNN emocional.
     El estado se guarda en disco y sobrevive a reinicios.
     """
+    origin = _current_origin()
     with storage.lock(QUALIA_DIR):  # leer, vivir la experiencia y guardar sin que otra sesión se cuele
         _sync_qualia()
+        provenance = _qualia_provenance()  # antes de vivirla: migra lo antiguo con su texto antiguo
         with _quiet():
             _spirit.experimentar(event, float(charge), emotion)
             reflection = _spirit.reflexionar()
             prediction = _spirit.predecir_futuro()
         _save_spirit()
+        _write_provenance(provenance + [origin])  # en el mismo bloqueo que el diario
     balance, arousal = affect_balance(_spirit.estado_emocional.emociones)
     return _plain({"reflection": reflection, "emotions": _spirit.estado_emocional.emociones,
                    "tone": _spirit.estado_emocional.tono_general(), "mode": _mode(_spirit),
@@ -2419,12 +2538,19 @@ def agix_qualia_experience(event: str, charge: float, emotion: str) -> dict:
 
 @server.tool()
 def agix_qualia_state(diary_entries: int = 20) -> dict:
-    """Estado completo del espíritu Qualia: emociones, tono, modo, predicción, asociaciones
-    aprendidas, diario reciente, introspección, configuración y metaevaluación.
+    """Estado del espíritu Qualia: emociones, tono, modo, predicción, asociaciones, diario,
+    introspección, configuración y metaevaluación.
 
-    introspection y meta salen de la metacognición persistente (la misma que
-    agix_metacognition_state); la ética se evalúa aparte con agix_ethics_judge / agix_meta_evaluate.
+    diary: últimas diary_entries (0 = ninguna); solo las de este proyecto llevan texto (las de otros,
+    event null). diary_this_project cuenta las propias. introspection y meta salen de la
+    metacognición (como agix_metacognition_state); la ética, aparte: agix_ethics_judge.
     """
+    # Detalles: el diario es de todo el PC; la procedencia (qualia_procedencia.json) decide qué
+    # entradas son de esta memoria. Se lee junto al diario, con el bloqueo de la Qualia.
+    with storage.lock(QUALIA_DIR):
+        _sync_qualia()
+        diary, provenance = list(_spirit.diario()), _qualia_provenance()
+    rows, own_total = _diary_view(diary, provenance, diary_entries)
     with _quiet():
         prediction = _spirit.predecir_futuro()
         coherence = _self_assess()
@@ -2445,7 +2571,7 @@ def agix_qualia_state(diary_entries: int = 20) -> dict:
                    "tone": _spirit.estado_emocional.tono_general(), "mode": _mode(_spirit),
                    "balance": balance, "arousal": arousal,
                    "predicted_next": prediction, "learned_associations": _associations(_spirit),
-                   "diary": _spirit.diario()[-diary_entries:], "diary_total": len(_spirit.diario()),
+                   "diary": rows, "diary_total": len(diary), "diary_this_project": own_total,
                    "introspection": intro, "config": _load_qualia_config(), "meta": meta})
 
 
@@ -2501,6 +2627,7 @@ def _qualia_configure(decay, plasticity, name, optimism, introversion, energy, r
             f.unlink(missing_ok=True)
         _spirit = _new_spirit(cfg)
         _meta.spirit = _spirit
+        _write_provenance([])  # el diario nace vacío: su procedencia también
     else:
         _spirit.atenuacion = cfg["atenuacion"]
         # Mismo estado, distinto criterio de modos: basta con cambiar la clase
