@@ -127,9 +127,14 @@ def test_nash_tope_documentado_en_la_descripcion(server):
     assert "13" in listed_tool(server, "agix_nash_equilibria").description
 
 
-# Margen para los runners de Windows del CI: el peor caso permitido tarda ~0,5 s en una máquina
-# normal (~1 s con la suite entera). Es 4× el objetivo de 2 s, que no se comprueba aquí para no
-# hacer el test intermitente; los tests de abajo garantizan que nada más grande llega a nashpy.
+# Margen de CPU: el peor caso permitido tarda ~0,5 s en una máquina normal (~1-2 s con la suite
+# entera, importar nashpy incluido). Es 3× lo que tarda dentro de la suite, para no hacer el test
+# intermitente: solo detecta regresiones de ~3× o más. Los tests de abajo garantizan que nada más
+# grande llega a nashpy.
+# Se mide la CPU del proceso (time.process_time), no el reloj: lo que se vigila es que nashpy no
+# se dispare. La espera de disco o antivirus (p. ej. al importar nashpy por primera vez en un venv
+# recién creado, medida en 6-9 s de reloj con ~1,8 s de CPU) no cuenta. Por eso este test YA NO
+# mide el tiempo de respuesta en frío que ve el cliente.
 NASH_PEOR_CASO_MAX_S = 6.0
 
 
@@ -146,13 +151,16 @@ def nashpy_prohibido(monkeypatch):
 
 
 def test_nash_peor_caso_permitido_responde_dentro_del_margen(server):
-    """Pagos todos iguales (el peor caso de nashpy), al tope: 6×7 y 1×12."""
+    """Pagos todos iguales (el peor caso de nashpy), al tope: 6×7 y 1×12.
+
+    Mide CPU del proceso (time.process_time), no reloj: vigila que nashpy no se dispare; la espera
+    de disco o antivirus no cuenta."""
     for f, c in ((6, 7), (7, 6), (1, 12)):
         assert f + c == server.NASH_MAX_STRATEGIES
-        t = time.perf_counter()
+        t = time.process_time()
         r = server.agix_nash_equilibria(igual(f, c), igual(f, c))
-        dt = time.perf_counter() - t
-        assert dt < NASH_PEOR_CASO_MAX_S, f"{f}×{c}: {dt:.2f} s"
+        dt = time.process_time() - t
+        assert dt < NASH_PEOR_CASO_MAX_S, f"{f}×{c}: {dt:.2f} s de CPU"
         assert r["count"] > 0
 
 
