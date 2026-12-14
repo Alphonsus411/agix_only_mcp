@@ -1,9 +1,12 @@
 """ci_local.py: el CI de GitHub Actions hecho en el PC.
 
-Ningún test lanza pytest, pip, py, wsl ni gh de verdad: `subprocess.run` se sustituye por un
-simulador que contesta según el comando y deja anotado todo lo que se le pidió."""
+Casi ningún test lanza pytest, pip, py, wsl ni gh de verdad: `ci_local._ejecutar` (no `subprocess.run`,
+que usa también la biblioteca estándar) se sustituye por un simulador que contesta según el comando
+y deja anotado todo lo que se le pidió. Las excepciones son los que prueban `_ejecutar` con un
+proceso real y los de `bash` real (solo Linux), que ejecutan SCRIPT_WSL con un python falso."""
 import datetime
 import hashlib
+import os
 import platform
 import shutil
 import subprocess
@@ -16,6 +19,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import ci_local  # noqa: E402
+
+_SUBPROCESS_RUN_ORIGINAL = subprocess.run  # el de verdad, antes de que ningún test lo toque
 
 SHA = "5f5ad98" + "0" * 33
 OTRO_SHA = "f" * 40
@@ -77,11 +82,17 @@ class Simulador:
         """Como con(), pero devuelve (comando, kwargs) para mirar cwd o input."""
         return [(c, kw) for c, kw in self.llamadas if self._contiene(c, elementos)]
 
-    # -- el subprocess.run falso ---------------------------------------------------------
-    def __call__(self, cmd, **kw):
+    # -- el _ejecutar falso --------------------------------------------------------------
+    def __call__(self, cmd, cwd=None, entrada=None):
+        """Sustituye a ci_local._ejecutar: devuelve (código, bytes) como él. Se anota cada llamada
+        con las claves cwd e input."""
         cmd = [str(c) for c in cmd]
-        self.llamadas.append((cmd, kw))
-        self.cwd_actual = kw.get("cwd")
+        self.llamadas.append((cmd, {"cwd": cwd, "input": entrada}))
+        self.cwd_actual = cwd
+        r = self._despachar(cmd)
+        return r.returncode, r.stdout
+
+    def _despachar(self, cmd):
         unido = " ".join(cmd)
         if cmd[0] == "git":
             return self._git(cmd)
@@ -158,7 +169,8 @@ class Simulador:
 @pytest.fixture()
 def sim(monkeypatch):
     s = Simulador()
-    monkeypatch.setattr(ci_local.subprocess, "run", s)
+    # Se sustituye _ejecutar de ci_local, NO subprocess.run: ese lo usa también la biblioteca estándar
+    monkeypatch.setattr(ci_local, "_ejecutar", s)
     return s
 
 
@@ -398,6 +410,141 @@ def test_wsl_el_script_comprueba_de_verdad_que_el_venv_tiene_pip():
     assert "-m pip --version" in script
 
 
+def test_script_wsl_cada_paso_sale_con_su_propio_codigo_y_nunca_con_el_de_pytest_o_pip():
+    """3 venv, 4 instalación, 5 contrato, 6 suite. pytest devuelve 3 en un error interno: no puede
+    acabar siendo «falta python3-venv». Ningún paso deja pasar su código ni `exit $?`."""
+    script = ci_local.SCRIPT_WSL
+    lineas = [l.strip() for l in script.splitlines() if l.strip()]
+
+    def con(trozo):
+        return [l for l in lineas if trozo in l and "$V/bin/python" in l and not l.startswith("echo")]
+
+    for trozo, codigo in (("-m pip install", 4), ("-m pytest tests/test_dependency_contract.py", 5),
+                          ("-m pytest tests -q", 6)):
+        encontradas = con(trozo)
+        assert encontradas, trozo
+        for linea in encontradas:
+            assert linea.endswith(f"|| exit {codigo}"), linea
+    assert 'echo "$REQ" > "$V/.requirements.sha256" || exit 4' in lineas  # la escritura del sello
+    assert script.count("exit 3") == 1  # solo en el bloque de creación del venv
+    assert lineas[-1].endswith("|| exit 6")  # lo último que se ejecuta es la suite, traducida
+    for malo in ("exit $?", 'exit "$?"', "set -e", "exec "):
+        assert malo not in script, malo
+
+
+def _bash_real_de_linux():
+    return sys.platform != "win32" and shutil.which("bash") is not None
+
+
+@pytest.mark.skipif(not _bash_real_de_linux(), reason="el script de WSL solo se ejecuta en Linux")
+@pytest.mark.parametrize("rc_contrato, rc_suite, esperado", [
+    (3, 0, 5),  # error interno de pytest (3) en el contrato -> 5, NO 3
+    (0, 3, 6),  # error interno de pytest (3) en la suite -> 6, NO 3
+    (1, 0, 5), (0, 1, 6), (0, 0, 0),
+])
+def test_script_wsl_traduce_los_codigos_de_pytest_ejecutado_con_bash_real(
+        carpeta_temporal, rc_contrato, rc_suite, esperado):
+    home = carpeta_temporal.crear("cilocal-home-")
+    base = home / "agix-mcp-ci"
+    (base / f"src-{SHA}").mkdir(parents=True)
+    bin_ = base / "venv-wsl" / "bin"
+    bin_.mkdir(parents=True)
+    (base / "venv-wsl" / ".requirements.sha256").write_text("hash\n")  # venv vigente: no se rehace
+    falso = bin_ / "python"
+    falso.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        f"  *test_dependency_contract*) exit {rc_contrato};;\n"
+        f'  *"-m pytest tests"*) exit {rc_suite};;\n'
+        "esac\n"
+        "echo 3.12.0\n"
+    )
+    falso.chmod(0o755)
+    r = subprocess.run(["bash", "-s", "--", SHA, "hash"], input=ci_local.SCRIPT_WSL.encode(),
+                       env={**os.environ, "HOME": str(home)}, capture_output=True)
+    assert r.returncode == esperado, r.stdout + r.stderr
+
+
+@pytest.mark.skipif(not _bash_real_de_linux(), reason="el script de WSL solo se ejecuta en Linux")
+@pytest.mark.parametrize("python3_falso, pip_install, esperado", [
+    ("exit 1", 0, 3),  # `python3 -m venv` falla: falta python3-venv
+    ("ok", 3, 4),  # el venv se crea pero pip install devuelve 3: instalación (4), NO 3
+])
+def test_script_wsl_venv_e_instalacion_tienen_codigos_distintos_con_bash_real(
+        carpeta_temporal, python3_falso, pip_install, esperado):
+    home = carpeta_temporal.crear("cilocal-home-")
+    base = home / "agix-mcp-ci"
+    (base / f"src-{SHA}").mkdir(parents=True)
+    (base / f"src-{SHA}" / "requirements.txt").write_text("")
+    path_falso = carpeta_temporal.crear("cilocal-path-")
+    py3 = path_falso / "python3"
+    crea_venv = (  # un python3 que "crea" el venv con un python falso dentro
+        'V="$3"; mkdir -p "$V/bin"; '
+        f'printf \'#!/bin/sh\\ncase "$*" in *"pip install"*) exit {pip_install};; esac\\nexit 0\\n\' > "$V/bin/python"; '
+        'chmod +x "$V/bin/python"'
+    )
+    py3.write_text("#!/bin/sh\n" + (python3_falso if python3_falso != "ok" else crea_venv) + "\n")
+    py3.chmod(0o755)
+    r = subprocess.run(["bash", "-s", "--", SHA, "hash"], input=ci_local.SCRIPT_WSL.encode(),
+                       env={**os.environ, "HOME": str(home), "PATH": f"{path_falso}:{os.environ['PATH']}"},
+                       capture_output=True)
+    assert r.returncode == esperado, r.stdout + r.stderr
+
+
+@pytest.mark.skipif(not _bash_real_de_linux(), reason="el script de WSL solo se ejecuta en Linux")
+def test_script_wsl_si_falla_solo_la_instalacion_de_requirements_sale_con_4_con_bash_real(carpeta_temporal):
+    """`pip install --upgrade pip` pasa y falla solo `pip install -r requirements.txt pytest` (con 3,
+    el código de pytest en error interno y el de «falta venv»): el script debe salir con 4."""
+    home = carpeta_temporal.crear("cilocal-home-")
+    base = home / "agix-mcp-ci"
+    (base / f"src-{SHA}").mkdir(parents=True)
+    (base / f"src-{SHA}" / "requirements.txt").write_text("")
+    path_falso = carpeta_temporal.crear("cilocal-path-")
+    py3 = path_falso / "python3"
+    py3.write_text(
+        "#!/bin/sh\n"
+        'V="$3"; mkdir -p "$V/bin"; '
+        "printf '#!/bin/sh\\ncase \"$*\" in *\"-r requirements.txt\"*) exit 3;; esac\\nexit 0\\n' > \"$V/bin/python\"; "
+        'chmod +x "$V/bin/python"\n'
+    )
+    py3.chmod(0o755)
+    r = subprocess.run(["bash", "-s", "--", SHA, "hash"], input=ci_local.SCRIPT_WSL.encode(),
+                       env={**os.environ, "HOME": str(home), "PATH": f"{path_falso}:{os.environ['PATH']}"},
+                       capture_output=True)
+    assert r.returncode == 4, r.stdout + r.stderr
+
+
+@pytest.mark.skipif(not _bash_real_de_linux(), reason="el script de WSL solo se ejecuta en Linux")
+def test_script_wsl_si_falla_la_escritura_del_sello_sale_con_4_con_bash_real(carpeta_temporal):
+    """El sello (.requirements.sha256) es una CARPETA: `echo > sello` falla. Sin `|| exit 4` el script
+    seguiría y saldría con 0 (el python falso pasa contrato y suite), dando por bueno un venv sin sello."""
+    home = carpeta_temporal.crear("cilocal-home-")
+    base = home / "agix-mcp-ci"
+    (base / f"src-{SHA}").mkdir(parents=True)
+    (base / f"src-{SHA}" / "requirements.txt").write_text("")
+    path_falso = carpeta_temporal.crear("cilocal-path-")
+    py3 = path_falso / "python3"
+    py3.write_text(
+        "#!/bin/sh\n"
+        'V="$3"; mkdir -p "$V/bin" "$V/.requirements.sha256"; '  # el sello ya existe, como carpeta
+        "printf '#!/bin/sh\\nexit 0\\n' > \"$V/bin/python\"; chmod +x \"$V/bin/python\"\n"
+    )
+    py3.chmod(0o755)
+    r = subprocess.run(["bash", "-s", "--", SHA, "hash"], input=ci_local.SCRIPT_WSL.encode(),
+                       env={**os.environ, "HOME": str(home), "PATH": f"{path_falso}:{os.environ['PATH']}"},
+                       capture_output=True)
+    assert r.returncode == 4, r.stdout + r.stderr
+
+
+def test_el_aviso_del_codigo_3_dice_que_falta_python3_o_python3_venv_en_wsl(sim, entorno):
+    sim.rc_wsl = 3
+    sim.salida_wsl = ""
+    ejecutar(entorno, "--wsl")
+    texto = informe(entorno)
+    assert "falta python3 o python3-venv en WSL" in texto
+    assert "apt install" in texto
+
+
 def test_wsl_el_script_ejecuta_contrato_y_despues_la_suite():
     script = ci_local.SCRIPT_WSL
     assert script.index("test_dependency_contract") < script.index("pytest tests -q")
@@ -614,6 +761,92 @@ def test_con_la_ruta_que_contiene_gh_solo_hay_una_llamada_a_gh(sim, carpeta_temp
     ejecutar(entorno_gh, "--pythons", "3.11", "--status")
     llamadas_gh = sim.con("gh")
     assert len(llamadas_gh) == 1, llamadas_gh
+
+
+# ---- el simulador sustituye _ejecutar de ci_local, NO subprocess.run de todo el proceso --------
+# Con subprocess.run parcheado, la biblioteca estándar también caía en el simulador: platform.
+# platform() lanza `ver` en Windows con Python 3.11 y `uname -p` en Linux, y el simulador lanzaba
+# AssertionError("comando inesperado"). En Windows 3.12 no lanza nada, por eso no se veía.
+def test_el_simulador_no_sustituye_subprocess_run_de_todo_el_proceso(sim):
+    assert subprocess.run is _SUBPROCESS_RUN_ORIGINAL
+    assert ci_local.subprocess.run is _SUBPROCESS_RUN_ORIGINAL
+
+
+def test_un_proceso_real_de_la_biblioteca_estandar_funciona_durante_el_simulador(sim):
+    r = subprocess.run([sys.executable, "-c", "print('ok')"], capture_output=True, text=True)
+    assert r.stdout.strip() == "ok"
+
+
+def test_platform_platform_no_pasa_por_el_simulador(sim, monkeypatch):
+    monkeypatch.setattr(platform, "_platform_cache", {}, raising=False)  # que lance sus procesos
+    monkeypatch.setattr(platform, "_uname_cache", None, raising=False)
+    assert platform.platform()
+    assert not [c for c in sim.comandos() if c[0] in ("ver", "uname") or "ver" == "".join(c)]
+
+
+def test_ci_local_solo_usa_subprocess_dentro_de__ejecutar():
+    import ast
+    arbol = ast.parse((ROOT / "ci_local.py").read_text(encoding="utf-8"))
+    permitidos = {id(n) for f in ast.walk(arbol) if isinstance(f, ast.FunctionDef) and f.name == "_ejecutar"
+                  for n in ast.walk(f)}
+    for nodo in ast.walk(arbol):
+        if isinstance(nodo, ast.ImportFrom) and nodo.module == "subprocess":
+            pytest.fail(f"línea {nodo.lineno}: from subprocess import ...; usa _ejecutar")
+        if isinstance(nodo, ast.Name) and nodo.id == "subprocess" and id(nodo) not in permitidos:
+            pytest.fail(f"línea {nodo.lineno}: subprocess fuera de _ejecutar")
+        if isinstance(nodo, ast.Attribute) and isinstance(nodo.value, ast.Name) and nodo.value.id == "os" \
+                and nodo.attr in ("system", "popen"):
+            pytest.fail(f"línea {nodo.lineno}: os.{nodo.attr} fuera de _ejecutar")
+
+
+# ---- el aviso de python3-venv solo sale con el código 3, no por una marca en la salida -----------
+def test_wsl_con_la_marca_en_la_salida_pero_otro_codigo_no_dice_que_falta_venv(sim, entorno):
+    sim.rc_wsl = 6
+    sim.salida_wsl = (  # una línea de traceback de un test que menciona la marca, como la real
+        "##OS=Ubuntu 24.04\n##PYTHON=3.12.3\n##AGIX=1.11.1\n"
+        "        sim.salida_wsl = '...\\n##FALTA_VENV\\n'\n1 failed\n"
+    )
+    assert ejecutar(entorno, "--wsl") != 0
+    assert "FALTA_VENV" in informe(entorno)  # la línea del traceback sigue ahí
+    assert "python3-venv" not in informe(entorno)
+    assert "apt install" not in informe(entorno)
+
+
+# ---- los procesos hijos escriben en UTF-8: nada de caracteres de reemplazo en el informe ----------
+def test_ejecutar_recoge_la_salida_de_python_con_acentos_sin_caracteres_de_reemplazo():
+    """Sin PYTHONUTF8=1, en Windows el hijo escribe en cp1252 por la tubería y se decodificaba mal
+    («no est� definido»). Proceso real, sin simulador."""
+    rc, salida = ci_local._ejecutar([sys.executable, "-c", "print('no está definido, 6×7')"])
+    assert rc == 0
+    assert ci_local._texto(salida).strip() == "no está definido, 6×7"
+
+
+def test_ejecutar_anade_pythonutf8_a_una_copia_del_entorno_y_conserva_path(monkeypatch):
+    """PYTHONUTF8=1 se SUMA a una copia de os.environ: sustituir el entorno entero perdería PATH
+    (y con él git, gh, wsl, py...). Se captura lo que llega a subprocess.run, sin lanzar nada."""
+    capturado = {}
+
+    def falso(cmd, **kw):
+        capturado.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"")
+
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+    monkeypatch.setattr(ci_local.subprocess, "run", falso)
+    ci_local._ejecutar(["git", "--version"])
+    env = capturado["env"]
+    assert env["PYTHONUTF8"] == "1"
+    assert env["PATH"] == os.environ["PATH"]
+    assert env == {**os.environ, "PYTHONUTF8": "1"}
+    assert "PYTHONUTF8" not in os.environ  # el entorno del propio proceso no se toca
+
+
+def test_texto_no_lanza_nunca_por_la_codificacion():
+    """git, gh y wsl.exe no hacen caso a PYTHONUTF8, y wsl.exe escribe sus mensajes en UTF-16."""
+    assert "�" in ci_local._texto(b"error: \xff\xfe no es UTF-8 v\xe1lido")  # no lanza
+    assert ci_local._texto(b"") == ""
+    # UTF-16 sin BOM, como los mensajes propios de wsl.exe: los NUL no deben quedar en el informe
+    assert ci_local._texto("Error de WSL".encode("utf-16-le")) == "Error de WSL"
+    assert "\x00" not in ci_local._texto(b"a\x00b\x00")
 
 
 # ------------------------------------------------- guarda: no se publica success a ciegas -----

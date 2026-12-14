@@ -245,7 +245,7 @@ Qué hace:
   `requirements.txt` y se rehace si cambia. Instala `requirements.txt` y `pytest`, y ejecuta como el
   CI: primero `tests/test_dependency_contract.py` y, si pasa, la suite completa.
 - `--wsl` hace lo mismo con el `python3` de la distro y un venv propio dentro de WSL. Si falta
-  `python3-venv` falla diciéndolo: `sudo apt install python3-venv`.
+  `python3` o `python3-venv` falla diciéndolo: `sudo apt install python3 python3-venv`.
 - `--pinned` comprueba que el clon de `agi_core` está en el commit fijado en
   `.github/workflows/mcp-pinned-source.yml` (se lee de ahí) y sin cambios, instala AGIX desde ese
   código (`pip install --no-deps --force-reinstall`) en un venv aparte, ejecuta `pip check`, el

@@ -37,7 +37,8 @@ SELLO = ".requirements.sha256"
 
 # Script que se ejecuta DENTRO de WSL (se pasa por stdin a `bash -s -- <sha> <hash de requirements>`).
 # Crea el venv de verdad y comprueba que tiene pip: `python3 -m venv --help` funciona aunque falte
-# python3-venv. Códigos de salida: 3 = falta python3-venv, 4 = instalación, 5 = contrato, 6 = suite.
+# python3-venv. Códigos de salida: 3 = falta python3 o python3-venv, 4 = instalación, 5 = contrato,
+# 6 = suite.
 SCRIPT_WSL = """\
 SHA="$1"
 REQ="$2"
@@ -50,12 +51,11 @@ if [ ! -x "$V/bin/python" ] || [ "$(cat "$V/.requirements.sha256" 2>/dev/null)" 
   rm -rf "$V"
   if ! python3 -m venv "$V" || ! "$V/bin/python" -m pip --version; then
     rm -rf "$V"
-    echo "##FALTA_VENV"
     exit 3
   fi
   "$V/bin/python" -m pip install --upgrade pip || exit 4
   "$V/bin/python" -m pip install -r requirements.txt pytest || exit 4
-  echo "$REQ" > "$V/.requirements.sha256"
+  echo "$REQ" > "$V/.requirements.sha256" || exit 4
 fi
 echo "##PYTHON=$("$V/bin/python" -I -c 'import sys; print(sys.version.split()[0])')"
 echo "##AGIX=$("$V/bin/python" -I -c 'import importlib.metadata as m; print(m.version("agix"))')"
@@ -64,8 +64,9 @@ echo "##AGIX=$("$V/bin/python" -I -c 'import importlib.metadata as m; print(m.ve
 """
 
 AYUDA_VENV_WSL = (
-    "Falta python3-venv en WSL (%s): ejecuta en WSL `sudo apt install python3-venv` "
-    "(si lo pide, `python3.X-venv` con tu versión) y repite." % DISTRO_WSL
+    "Código 3: falta python3 o python3-venv en WSL (%s): ejecuta en WSL "
+    "`sudo apt install python3 python3-venv` (si lo pide, `python3.X-venv` con tu versión) y repite."
+    % DISTRO_WSL
 )
 
 
@@ -90,10 +91,15 @@ def ahora() -> datetime.datetime:
 
 # ------------------------------------------------------------------------- subprocesos ------
 def _ejecutar(cmd, cwd=None, entrada=None):
-    """(código, bytes de stdout+stderr). Único punto por el que se lanzan procesos."""
+    """(código, bytes de stdout+stderr). Único punto por el que se lanzan procesos.
+
+    Los hijos de Python (pytest, pip...) escriben en UTF-8 (PYTHONUTF8=1, sumado a una copia del
+    entorno: no se sustituye, perdería PATH). Sin eso, en Windows lo hacen en cp1252 por la
+    tubería y se decodificaban con caracteres de reemplazo. git, gh y wsl.exe no lo respetan:
+    _texto decodifica sin lanzar nunca."""
     r = subprocess.run(
         [str(c) for c in cmd], cwd=None if cwd is None else str(cwd), input=entrada,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUTF8": "1"},
     )
     return r.returncode, r.stdout or b""
 
@@ -270,7 +276,7 @@ def entorno_wsl(repo, sha, req_hash) -> Entorno:
     texto = _texto(salida)
     marcas = dict(re.findall(r"^##(OS|PYTHON|AGIX)=(.*)$", texto, re.MULTILINE))
     resumen = _ultimas(texto)
-    if rc == 3 or "##FALTA_VENV" in texto:
+    if rc == 3:  # solo el código: la salida de los tests puede contener cualquier cadena
         resumen += "\n" + AYUDA_VENV_WSL
     return Entorno(nombre, marcas.get("OS", "WSL (SO desconocido)"), marcas.get("PYTHON", "?"),
                    marcas.get("AGIX", "?"), rc == 0, resumen)
