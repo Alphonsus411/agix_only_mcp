@@ -211,6 +211,58 @@ Tests: `.venv\Scripts\python -m pytest tests -q`.
   4/5 aciertos), con "ambivalencia" si empatan; las lecciones usan la registrada en vez de un
   "Mejorar acción ..." genérico.
 
+## CI local
+
+GitHub Actions está **desactivado** en este repositorio por la cuota de minutos. Los workflows de
+`.github/workflows/` siguen en el repo, desactivados con `gh workflow disable`, y lo que hacían se
+ejecuta en el PC con `ci_local.py` (solo biblioteca estándar).
+
+```
+python ci_local.py                       # Windows, Python 3.11 y 3.12
+python ci_local.py --wsl                 # además, dentro de WSL (distro Ubuntu)
+python ci_local.py --wsl --status        # y publica el estado del commit en GitHub
+python ci_local.py --pinned RUTA_AL_CLON # además, con AGIX fijado (clon de agi_core)
+python ci_local.py --pythons 3.12        # otras versiones de Windows
+```
+
+**Orden para validar un PR:** primero `git push` y después `python ci_local.py --wsl --status`.
+`--status` publica el estado en el commit de GitHub (`gh api .../statuses/<sha>`): si el commit
+todavía no está allí, `gh` responde «No commit found» y el script pide hacer push primero. `gh`
+debe estar con la cuenta **Alphonsus411** (`gh auth status`, `gh auth switch`); con otra cuenta el
+repositorio no se ve y el script lo indica.
+
+Qué hace:
+
+- Se niega a ejecutar si hay cambios en archivos seguidos (`git status --porcelain
+  --untracked-files=no`) y anota el hash completo de `HEAD`: el resultado vale para **ese commit**.
+  Los archivos sin seguir no cuentan.
+- Prueba el **árbol exacto del commit**, no la carpeta de trabajo: en Windows con `git worktree add
+  --detach` en `%LOCALAPPDATA%\agix-mcp-ci\src-<sha>` (se borra al terminar) y en WSL con
+  `git archive` a una carpeta del home de WSL (nunca sobre `/mnt/c`). Un `tests/test_nuevo.py` sin
+  `git add` no entra en el «verde en `<sha>`».
+- En Windows usa el lanzador `py -<versión>` y un venv **fuera del repo**
+  (`%LOCALAPPDATA%\agix-mcp-ci\py311`, …) que se reutiliza mientras no cambie el hash de
+  `requirements.txt` y se rehace si cambia. Instala `requirements.txt` y `pytest`, y ejecuta como el
+  CI: primero `tests/test_dependency_contract.py` y, si pasa, la suite completa.
+- `--wsl` hace lo mismo con el `python3` de la distro y un venv propio dentro de WSL. Si falta
+  `python3` o `python3-venv` falla diciéndolo: `sudo apt install python3 python3-venv`.
+- `--pinned` comprueba que el clon de `agi_core` está en el commit fijado en
+  `.github/workflows/mcp-pinned-source.yml` (se lee de ahí) y sin cambios, instala AGIX desde ese
+  código (`pip install --no-deps --force-reinstall`) en un venv aparte, ejecuta `pip check`, el
+  contrato y la suite. Solo hace falta cuando cambia `requirements.txt`.
+- Guarda el informe en `%LOCALAPPDATA%\agix-mcp-ci\informes\<sha>.md` (hash, fecha, por entorno el SO,
+  la versión exacta de Python y de AGIX, el resultado y las últimas líneas reales de pytest), lo
+  imprime y sale con código distinto de 0 si falla cualquier entorno.
+- `--status` publica `success` **solo si todos** los entornos pasan; si algo falla o no se pudo
+  ejecutar, publica `failure`. El contexto del estado es `ci-local`.
+
+Qué no cubre respecto a los workflows: eran 8 jobs (Ubuntu y Windows, Python 3.11 y 3.12, con y sin
+AGIX fijado). En local, Windows usa las versiones de `--pythons` (por defecto 3.11 y 3.12), WSL usa
+solo el Python de la distro (una versión) y `--pinned` corre solo en Windows.
+
+Para reactivar Actions: `gh workflow enable "MCP regression tests"` y `gh workflow enable "MCP
+against pinned private AGIX Core"`.
+
 ## Marcas de tiempo
 
 Todas en UTC con la zona explícita (`2026-11-16T08:05:48+00:00`): episodios, decisiones, sueños y
