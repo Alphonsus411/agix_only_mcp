@@ -147,7 +147,7 @@ cuenta como repetición de la que queda y una retirada por obsoleta deja de cont
 | `agix_meta_evaluate` | `DynamicMetaEvaluator` | Coherencia, ética, tono afectivo (historial persistente compartido) |
 | `agix_decision_record` | `MetacognitionManager` | Decisión + resultado + lección + meta + módulos implicados |
 | `agix_decision_review` | `DecisionReviewer` | Aciertos/errores, lecciones reales, acierto por acción y meta, errores repetidos; se guarda en la autonarrativa |
-| `agix_metacognition_state` | `MetacognitionManager` + `SelfOrganizationMonitor` | Coherencia, auto-organización y componentes, proto-agencia |
+| `agix_metacognition_state` | `MetacognitionManager` | Coherencia, módulos y dependencias (nombres normalizados, sin repetidos), proto-agencia |
 | `agix_identity_define` / `agix_identity_event` | `SyntheticIdentity` + `SelfModel` | Identidad persistente: nombre, origen, atributos, rasgos e hitos (opcionalmente a la autonarrativa) |
 | `agix_identity_portrait` | Todos | Autorretrato unificado: identidad + Qualia + autonarrativa + metacognición, con síntesis en texto |
 | `agix_resolve_internal_conflict` | `EpisodicMemory` | Deliberación entre hipótesis: peso + resultado (aciertos − fallos) y placer de los episodios cuya situación o decisión respaldan cada una |
@@ -283,8 +283,11 @@ como UTC y convierte a UTC los sueños antiguos (hora local de esta máquina), p
   desde la base de datos al arrancar. Su embedding son frecuencias de letras ASCII (ignora ñ y tildes) y
   `query_experiences` devuelve todo sin puntuación; el MCP añade coincidencia de palabras y top-k.
   La conexión se abre en el hilo de importación; el MCP la reabre con `check_same_thread=False` y un lock.
-- `MetacognitionManager` guarda sus decisiones (`ReflexiveLogic`) y la auto-organización solo en
+- `MetacognitionManager` guarda sus decisiones (`ReflexiveLogic`) y los módulos y dependencias solo en
   memoria, y su `AutonarrativeCore` es `:memory:`; el MCP persiste ambos y conecta la autonarrativa real.
+  AGIX añade los módulos de cada decisión sin quitar repetidos y su puntuación de auto-organización no
+  mide nada (se satura o vale ≈ 0), así que el MCP no la expone: normaliza los nombres (`server.py` →
+  `server`, `tests/x.py` → `tests`) al registrar y al mostrar, sin reescribir `metacognicion.json`.
   `DecisionReviewer` genera lecciones genéricas ("Mejorar acción 'X'"); el MCP conserva la lección real.
 - `NarrativeMemoryTree` no se persiste y descarta episodios intermedios al llenarse (K=2, D=3 conserva
   los primeros y los últimos); el MCP lo reconstruye reinsertando los episodios en orden.

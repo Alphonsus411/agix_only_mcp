@@ -1905,7 +1905,7 @@ def agix_intention_evaluate(
 
 # --------------------------------------------------------------------------- metacognición persistente
 # Un único MetacognitionManager para todo el servidor: su registro de decisiones y los datos de
-# auto-organización se guardan en metacognicion.json (AGIX los mantiene solo en memoria) y sus
+# módulos y dependencias se guardan en metacognicion.json (AGIX los mantiene solo en memoria) y sus
 # revisiones se escriben en la autonarrativa persistente en vez de en una base :memory:.
 METACOG_FILE = DATA_DIR / "metacognicion.json"
 with _quiet():
@@ -1914,6 +1914,69 @@ if not NARRATIVE_OFF:  # desactivada: la metacognición conserva su autonarrativ
     _metacog.autonarrative.conn.close()
     _metacog.autonarrative = _narrative
 _meta.manager = _metacog  # agix_meta_evaluate comparte historial con agix_decision_*
+
+
+def _module_name(name: Any) -> str:
+    """Nombre canónico de un módulo: sin espacios en los extremos, "\\" como "/", solo el primer
+    componente de una ruta y sin el sufijo ".py" (server.py y tests/test_x.py → server y tests).
+    Lo demás se deja tal cual (README.md, agix-mcp, git). Vacío o no texto → InputError."""
+    if not isinstance(name, str):
+        raise InputError(f"Nombre de módulo no válido: se esperaba texto y llegó {type(name).__name__}.")
+    out = name.strip().replace("\\", "/")
+    if "/" in out:
+        out = out.split("/", 1)[0]
+    out = out.removesuffix(".py")
+    if not out:
+        raise InputError(f"Nombre de módulo vacío: {name!r}.")
+    return out
+
+
+def _clean_modules(names: Any, *, strict: bool) -> list[str]:
+    """Nombres normalizados en el orden de llegada, con repetidos. strict=True (al registrar) falla
+    con los no válidos; strict=False (vista de datos antiguos) los omite para no romper la lectura."""
+    if not isinstance(names, (list, tuple)):
+        if strict:
+            raise InputError("Los módulos deben ser una lista de nombres.")
+        return []
+    out: list[str] = []
+    for raw in names:
+        try:
+            out.append(_module_name(raw))
+        except InputError:
+            if strict:
+                raise
+    return out
+
+
+def _clean_deps(deps: Any, *, strict: bool) -> dict[str, list[str]]:
+    """Dependencias con claves y valores normalizados; las claves que coinciden tras normalizar se
+    unen. Misma regla de strict que _clean_modules."""
+    if not isinstance(deps, dict):
+        if strict:
+            raise InputError("Las dependencias deben ser un objeto {módulo: [dependencias]}.")
+        return {}
+    out: dict[str, list[str]] = {}
+    for mod, targets in deps.items():
+        try:
+            key = _module_name(mod)
+        except InputError:
+            if strict:
+                raise
+            continue
+        out.setdefault(key, []).extend(_clean_modules(targets, strict=strict))
+    return out
+
+
+def _modules_view() -> list[str]:
+    """Módulos de la metacognición para mostrar: normalizados, sin repetidos y ordenados. Las
+    entradas antiguas de metacognicion.json se normalizan aquí, sin reescribir el archivo."""
+    return sorted(set(_clean_modules(_metacog.self_organization.active_modules, strict=False)))
+
+
+def _dependencies_view() -> dict[str, list[str]]:
+    """Dependencias para mostrar: normalizadas, sin repetidos y ordenadas."""
+    deps = _clean_deps(_metacog.self_organization.dependencies, strict=False)
+    return {mod: sorted(set(targets)) for mod, targets in sorted(deps.items())}
 
 
 def _save_metacog() -> None:
@@ -2053,17 +2116,18 @@ def agix_decision_record(
     action: qué se decidió; success: true/false, o null si aún no se sabe (pendiente: no cuenta en
         ningún porcentaje hasta fijarlo con agix_outcome_update); lesson: por qué salió así / qué
         aprender. goal: meta a la que servía (permite medir el acierto por meta).
-    modules / dependencies: módulos o componentes implicados y sus dependencias; alimentan la
-        puntuación de auto-organización.
-    Devuelve la coherencia (proporción de aciertos entre las que tienen resultado) y la auto-organización.
+    modules / dependencies: módulos o componentes implicados y sus dependencias. Los nombres se
+        normalizan (server.py y tests/x.py → server y tests) y no pueden estar vacíos.
+    Devuelve la coherencia (proporción de aciertos entre las que tienen resultado).
     """
     ctx = dict(context or {})
     if goal:
         ctx["goal"] = goal
     if modules:
-        ctx["active_modules"] = list(modules)
+        ctx["active_modules"] = list(dict.fromkeys(_clean_modules(modules, strict=True)))
     if dependencies:
-        ctx["dependencies"] = {k: list(v) for k, v in dependencies.items()}
+        ctx["dependencies"] = {mod: list(dict.fromkeys(targets))
+                               for mod, targets in _clean_deps(dependencies, strict=True).items()}
     result: dict[str, Any] = {"exito": None if success is None else bool(success)}
     if lesson:
         result["leccion"] = lesson
@@ -2073,7 +2137,6 @@ def agix_decision_record(
     event = _stamp_last_decision()
     _save_metacog()
     return _plain({"recorded": event, "coherence": coherence,
-                   "self_organization": _metacog.self_model.self_organization_score,
                    "total_decisions": len(_metacog.logic.registro_reflexivo)})
 
 
@@ -2181,20 +2244,16 @@ def agix_decision_review(max_items: int = 20, store_in_narrative: bool = False) 
 
 @server.tool()
 def agix_metacognition_state(recent: int = 10) -> dict:
-    """Estado de la metacognición: coherencia, auto-organización (y sus componentes), proto-agencia,
+    """Estado de la metacognición: coherencia, módulos y dependencias, proto-agencia,
     acierto por meta, decisiones recientes y la última revisión."""
-    so = _metacog.self_organization
     with _quiet():
         coherence = _self_assess()
     rows = _decision_rows(_metacog.logic.registro_reflexivo)
     return _plain({
         "total_decisions": len(rows),
         "coherence": coherence,
-        "self_organization": {"score": _metacog.self_model.self_organization_score,
-                              "module_complexity": so.module_complexity(),
-                              "interdependency": so.interdependency_complexity(),
-                              "temporal_coherence": so.temporal_coherence(),
-                              "active_modules": sorted(set(so.active_modules))},
+        "modules": _modules_view(),
+        "dependencies": _dependencies_view(),
         "proto_agency": _metacog.proto_agency,
         "by_goal": _group_rate(rows, "goal"),
         "recent": rows[-recent:],
@@ -2604,11 +2663,9 @@ def agix_qualia_state(diary_entries: int = 20) -> dict:
     # "estado" con éxito (coherencia siempre 1.0) y evaluaba la ética sobre un impacto vacío
     # (ethics 0.0, prob_exito 0.0 y aun así "cooperar"); el SelfModel del espíritu nadie lo
     # alimenta (modules {}, self_organization 0.0). Se usan los datos reales de la metacognición.
-    so = _metacog.self_organization
     intro = {"identity": dict(_spirit.self_model.identity),
-             "modules": sorted(set(so.active_modules)),
-             "traits": list(_metacog.self_model.traits),
-             "self_organization_score": _metacog.self_model.self_organization_score}
+             "modules": _modules_view(),
+             "traits": list(_metacog.self_model.traits)}
     meta = {"coherence": coherence, "decisions": len(_metacog.logic.registro_reflexivo),
             "proto_agency": _metacog.proto_agency,
             "affective_tone": _spirit.estado_emocional.tono_general()}
@@ -2931,7 +2988,7 @@ def agix_identity_portrait(recent_events: int = 5) -> dict:
 
     Combina la identidad (narrativa, rasgos, historia reciente), el estado afectivo de Qualia
     (tono, modo, personalidad), la autonarrativa (valores, metas y afectos dominantes) y la
-    metacognición (coherencia, metas en las que acierto o fallo, auto-organización), y termina
+    metacognición (coherencia, metas en las que acierto o fallo), y termina
     con la pregunta de autoevaluación de AGIX y una síntesis en texto.
     """
     with _quiet():
@@ -2974,7 +3031,6 @@ def agix_identity_portrait(recent_events: int = 5) -> dict:
         "narrative_self": narrative_self,
         "metacognition": {"coherence": coherence, "decisions": len(rows), "strong_goals": strong,
                           "weak_goals": weak,
-                          "self_organization": _metacog.self_model.self_organization_score,
                           "proto_agency": _metacog.proto_agency},
         "self_query": self_query,
         "synthesis": " ".join(parts),

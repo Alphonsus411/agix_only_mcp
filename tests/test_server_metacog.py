@@ -94,13 +94,13 @@ def test_meta_evaluate_comparte_historial(server, restart):
     assert s2.agix_metacognition_state()["total_decisions"] == 2
 
 
-def test_auto_organizacion_con_modulos(server):
+def test_modulos_y_dependencias_en_el_estado(server):
     server.agix_decision_record("integrar memoria", True, modules=["memoria", "qualia"],
                                 dependencies={"qualia": ["memoria"]})
-    so = server.agix_metacognition_state()["self_organization"]
-    assert so["active_modules"] == ["memoria", "qualia"]
-    assert so["module_complexity"] > 0 and so["interdependency"] == 0.5
-    assert so["score"] > 0
+    estado = server.agix_metacognition_state()
+    assert estado["modules"] == ["memoria", "qualia"]
+    assert estado["dependencies"] == {"qualia": ["memoria"]}
+    assert "self_organization" not in estado
 
 
 def test_conflicto_gana_la_voz_respaldada_por_la_memoria(server):
