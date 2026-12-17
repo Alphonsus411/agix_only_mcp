@@ -1056,6 +1056,40 @@ def _fact_str(pred: str, args: tuple[str, ...]) -> str:
     return str(Fact(pred, list(args)))
 
 
+def _strata(parsed) -> list[list]:
+    """Agrupa las reglas en estratos para que la negación por fallo sea correcta.
+
+    Un predicado negado en una regla debe estar completo antes de usar la regla: su estrato es
+    estrictamente menor que el de la conclusión (y una condición positiva, menor o igual). Las
+    conclusiones de una misma regla comparten estrato. Si la negación forma parte de un ciclo
+    (p depende de "no q" y q de p), no hay orden válido y se rechaza.
+    """
+    stratum: dict[str, int] = {}
+    for _, conds, heads in parsed:
+        for _, pred, _ in [*conds, *heads]:
+            stratum.setdefault(pred, 0)
+    limit = len(stratum)
+    changed = True
+    while changed:
+        changed = False
+        for text, conds, heads in parsed:
+            need = max([stratum[p] + (1 if neg else 0) for neg, p, _ in conds]
+                       + [stratum[p] for _, p, _ in heads])
+            for _, hpred, _ in heads:
+                if stratum[hpred] < need:
+                    if need > limit:
+                        raise InputError(
+                            "Las reglas no se pueden ordenar: una negación forma parte de un ciclo "
+                            f"(revisa {text!r}). La negación por fallo exige que el predicado "
+                            "negado no dependa de la conclusión.")
+                    stratum[hpred] = need
+                    changed = True
+    groups: dict[int, list] = {}
+    for rule in parsed:
+        groups.setdefault(stratum[rule[2][0][1]], []).append(rule)  # sus conclusiones comparten estrato
+    return [groups[s] for s in sorted(groups)]
+
+
 @server.tool()
 def agix_logic_infer(
     facts: list[str],
@@ -1069,7 +1103,8 @@ def agix_logic_infer(
 
     facts: hechos base, p. ej. ["padre(ana,juan)", "padre(juan,maria)"].
     rules: "cond1, cond2 -> conclusion"; variables con mayúscula o '?', '_' comodín, "no p(X)"
-        negación por fallo. Ej.: "padre(X,Y), padre(Y,Z) -> abuelo(X,Z)".
+        negación por fallo, por estratos (un ciclo con negación da error). Ej.:
+        "padre(X,Y), padre(Y,Z) -> abuelo(X,Z)".
     transitive / symmetric: predicados binarios con esa propiedad.
     query: patrón opcional para filtrar, p. ej. "abuelo(ana, Q)".
     Devuelve los hechos derivados con la regla y la sustitución que los produjo.
@@ -1091,22 +1126,33 @@ def agix_logic_infer(
     known = set(base)
     derived: list[dict] = []
     iterations = 0
-    for iterations in range(1, max_iterations + 1):
-        new = []
-        for text, conds, heads in parsed:
-            for b in _matches(conds, 0, known, {}):
-                for _, hpred, hargs in heads:
-                    g = _ground(hargs, b)
-                    if any(_is_var(a) for a in g):
-                        raise InputError(f"Variable sin ligar en la conclusión de: {text}")
-                    if (hpred, g) not in known and all(x["key"] != (hpred, g) for x in new):
-                        new.append({"key": (hpred, g), "rule": text, "binding": b, "iteration": iterations})
-        if not new:
-            break
-        for n in new:
-            known.add(n["key"])
-        derived.extend(new)
-    else:
+    complete = True
+    # Cada estrato llega a su punto fijo antes del siguiente: así un "no p(X)" se evalúa con p
+    # ya completo. max_iterations cuenta las rondas de todos los estratos.
+    for layer in _strata(parsed) or [[]]:  # sin reglas, una ronda vacía (iterations=1, como antes)
+        while True:
+            if iterations >= max_iterations:
+                complete = False
+                break
+            iterations += 1
+            new = []
+            for text, conds, heads in layer:
+                for b in _matches(conds, 0, known, {}):
+                    for _, hpred, hargs in heads:
+                        g = _ground(hargs, b)
+                        if any(_is_var(a) for a in g):
+                            raise InputError(f"Variable sin ligar en la conclusión de: {text}")
+                        if (hpred, g) not in known and all(x["key"] != (hpred, g) for x in new):
+                            new.append({"key": (hpred, g), "rule": text, "binding": b,
+                                        "iteration": iterations})
+            if not new:
+                break
+            for n in new:
+                known.add(n["key"])
+            derived.extend(new)
+    if not complete:
+        # Al agotar el límite no se evalúa ningún estrato más: un predicado sin terminar no se
+        # usa para negar
         log.warning("Límite de iteraciones alcanzado")
 
     out = [
@@ -1118,7 +1164,7 @@ def agix_logic_infer(
         "derived_count": len(out),
         "total_facts": len(known),
         "iterations": iterations,
-        "fixed_point": iterations < max_iterations or not derived,
+        "fixed_point": complete,
     }
     if query:
         qneg, qpred, qargs = _parse_atom(query)
