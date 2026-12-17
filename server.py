@@ -714,6 +714,56 @@ class BalancedQualiaSpirit(QualiaSpirit):
         self.modo_desconexion, self.modo_euforia = disconnected, euphoric
         self.ultimo_balance = (balance, arousal)
 
+# --- Plasticidad con mezcla parcial (fase 1 de la hoja de ruta de Qualia) -----
+# La plasticidad de AGIX sustituye cada emoción por la mezcla de todas que da la W normalizada por
+# filas (equivale a α = 1): con una W que ya ha acumulado co-activaciones, lo nunca vivido no baja
+# de ~0,10 y la dominante apenas se distingue de la segunda (estado aplanado). Aquí solo se mezcla
+# una parte: (1 − α)·e + α·norm(W)·e. α = 0,1 es decisión del usuario, medida con las últimas 100
+# entradas reales del diario (la única variante en la que lo nunca vivido cae a la mitad, en 9
+# entradas, y el estado sigue el orden de lo vivido); 0,3 y 0,5 mantenían un suelo de ~0,10.
+# No es configurable: no hay margen en las descripciones de las herramientas.
+PLASTICITY_MIX = 0.1
+
+
+class MixedEmotionalPlasticity(EmotionalPlasticity):
+    """EmotionalPlasticity cuyo adjust mezcla solo una parte (PLASTICITY_MIX) de norm(W)·e.
+
+    update() es el de AGIX: la W guardada sigue acumulando en bruto (su diagonal puede pasar de 1)
+    y no se normaliza ni se reescribe nunca; norm(W) se calcula en cada uso."""
+
+    def norm_weights(self) -> np.ndarray:
+        """W recortada a ≥ 0 y dividida por la suma de cada fila. Una fila con suma 0 es la fila
+        de la identidad (esa emoción no se mezcla). Devuelve una matriz nueva: la W no se toca."""
+        w = np.clip(np.asarray(self.model.weights, dtype=float), 0.0, None)
+        sums = w.sum(axis=1, keepdims=True)
+        vacia = sums[:, 0] == 0
+        sums[vacia] = 1.0
+        norm = w / sums
+        norm[vacia] = np.eye(len(w))[vacia]
+        return norm
+
+    def adjust(self, emociones: dict) -> dict:
+        if self.model is None or not emociones:
+            return dict(emociones)
+        vec = self._vector(emociones)
+        mod = np.clip((1 - PLASTICITY_MIX) * vec + PLASTICITY_MIX * (self.norm_weights() @ vec), 0.0, 1.0)
+        resultado = {e: float(mod[i]) for i, e in enumerate(self.emotion_order)}
+        for k, v in emociones.items():
+            resultado.setdefault(k, v)  # lo que el modelo aún no conoce, sin cambios (como AGIX)
+        return resultado
+
+
+def _with_mixed_plasticity(sp: QualiaSpirit) -> None:
+    """Cambia la plasticidad de AGIX del espíritu por la de mezcla parcial, con su learning_rate y
+    la W y el orden que ya tuviera. No hace nada si no hay plasticidad o ya es la de mezcla."""
+    old = sp.plasticidad
+    if old is None or isinstance(old, MixedEmotionalPlasticity):
+        return
+    new = MixedEmotionalPlasticity(learning_rate=old.learning_rate)
+    new.model, new.emotion_order = old.model, old.emotion_order
+    sp.plasticidad = new
+
+
 _RNN_PARAMS = ("Wxh", "Whh", "bh", "Wf", "Wi", "Wc", "Wo", "bf", "bi", "bc", "bo", "Why", "by")
 
 
@@ -728,8 +778,10 @@ def _load_qualia_config() -> dict:
 def _new_spirit(cfg: dict) -> QualiaSpirit:
     personality = PersonalityProfile(cfg["optimismo"], cfg["introversion"], cfg["energia"])
     cls = BalancedQualiaSpirit if cfg.get("modos", "balance") == "balance" else QualiaSpirit
-    return cls(nombre=cfg["nombre"], plasticidad=bool(cfg["plasticidad"]),
-               personality=personality, atenuacion=float(cfg["atenuacion"]))
+    sp = cls(nombre=cfg["nombre"], plasticidad=bool(cfg["plasticidad"]),
+             personality=personality, atenuacion=float(cfg["atenuacion"]))
+    _with_mixed_plasticity(sp)
+    return sp
 
 
 def _save_models(sp: QualiaSpirit) -> None:
@@ -754,6 +806,7 @@ def _load_models(sp: QualiaSpirit) -> None:
     modes = data.get("modos") or {}
     sp.modo_euforia = bool(modes.get("euforia", False))
     sp.modo_desconexion = bool(modes.get("desconexion", False))
+    _with_mixed_plasticity(sp)
     if "plasticidad" in data and sp.plasticidad is not None:
         pl = data["plasticidad"]
         n = len(pl["order"])
@@ -2736,7 +2789,7 @@ def _qualia_configure(decay, plasticity, name, optimism, introversion, energy, r
         # Mismo estado, distinto criterio de modos: basta con cambiar la clase
         _spirit.__class__ = BalancedQualiaSpirit if cfg.get("modos", "balance") == "balance" else QualiaSpirit
         if cfg["plasticidad"] and _spirit.plasticidad is None:
-            _spirit.plasticidad = EmotionalPlasticity()
+            _spirit.plasticidad = MixedEmotionalPlasticity()
         elif not cfg["plasticidad"]:
             _spirit.plasticidad = None
     _save_spirit()
