@@ -44,8 +44,8 @@ def test_meta_e_introspeccion_coinciden_con_la_metacognicion(server):
     assert meta["coherence"] == metacog["coherence"] == 0.5
     assert meta["decisions"] == 2
     assert meta["proto_agency"] == metacog["proto_agency"]
-    assert intro["self_organization_score"] == metacog["self_organization"]["score"] > 0
-    assert intro["modules"] == metacog["self_organization"]["active_modules"]
+    assert "self_organization_score" not in intro
+    assert intro["modules"] == metacog["modules"]
     assert meta["affective_tone"] == estado["tone"]
 
 
