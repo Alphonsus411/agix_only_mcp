@@ -106,6 +106,17 @@ Efectos de una entrada retirada o fusionada: deja de salir en búsquedas, recien
 estadísticas por meta siguen usando todo el historial. Para los errores repetidos, una fusionada
 cuenta como repetición de la que queda y una retirada por obsoleta deja de contar.
 
+## Prácticas de una decisión y huellas
+
+`agix_decision_record` acepta `context["practicas"]`: la lista de prácticas que **se usaron de
+verdad** al tomar o ejecutar la decisión (no las recomendables; si no se usó ninguna, se omite). El
+catálogo es cerrado: `test_primero`, `mutacion`, `reproducir_fallo`, `medir_antes`,
+`pasos_pequenos`, `buscar_antes`, `preguntar_usuario` y `copia_seguridad`. Un valor que no esté en
+él, o algo que no sea una lista, da error con los valores válidos y no se guarda nada.
+
+`huellas.py` calcula las huellas emocionales que dejan las decisiones en cada meta y módulo, con las
+prácticas de la decisión que las causa. Por ahora ninguna herramienta ni hook las muestra.
+
 ## Hooks y skill (uso automático)
 
 - **`hooks/agix_context.py`**: solo lee `~/.agix-mcp` (no importa agix, ~150 ms) y no imprime nada

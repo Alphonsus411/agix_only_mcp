@@ -34,7 +34,9 @@ log = logging.getLogger("agix-mcp")
 # se usa una carpeta temporal que se borra al salir: nada se lee ni se conserva.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import curation  # noqa: E402
+import huellas  # noqa: E402
 import memory_scope  # noqa: E402
+import modulos  # noqa: E402
 import storage  # noqa: E402
 import tool_errors  # noqa: E402
 from tool_errors import InputError  # noqa: E402
@@ -1970,18 +1972,11 @@ _meta.manager = _metacog  # agix_meta_evaluate comparte historial con agix_decis
 
 
 def _module_name(name: Any) -> str:
-    """Nombre canónico de un módulo: sin espacios en los extremos, "\\" como "/", solo el primer
-    componente de una ruta y sin el sufijo ".py" (server.py y tests/test_x.py → server y tests).
-    Lo demás se deja tal cual (README.md, agix-mcp, git). Vacío o no texto → InputError."""
-    if not isinstance(name, str):
-        raise InputError(f"Nombre de módulo no válido: se esperaba texto y llegó {type(name).__name__}.")
-    out = name.strip().replace("\\", "/")
-    if "/" in out:
-        out = out.split("/", 1)[0]
-    out = out.removesuffix(".py")
-    if not out:
-        raise InputError(f"Nombre de módulo vacío: {name!r}.")
-    return out
+    """Nombre canónico de un módulo (reglas en modulos.py). Vacío o no texto → InputError."""
+    try:
+        return modulos.nombre_canonico(name)
+    except ValueError as exc:
+        raise InputError(str(exc)) from None
 
 
 def _clean_modules(names: Any, *, strict: bool) -> list[str]:
@@ -2154,6 +2149,16 @@ def agix_meta_evaluate(context: dict, action: str, result: dict) -> dict:
     return _plain({**report, "message": message})
 
 
+def _check_practices(context: dict | None) -> None:
+    """context["practicas"], si viene, es una lista de nombres de huellas.PRACTICAS."""
+    if not context or "practicas" not in context:
+        return
+    value = context["practicas"]
+    if not isinstance(value, list) or any(p not in huellas.PRACTICAS for p in value):
+        raise InputError(f"'practicas' de 'context' debe ser una lista con valores de "
+                         f"{list(huellas.PRACTICAS)}; recibido {value!r}")
+
+
 @server.tool()
 def agix_decision_record(
     action: str,
@@ -2173,6 +2178,7 @@ def agix_decision_record(
         normalizan (server.py y tests/x.py → server y tests) y no pueden estar vacíos.
     Devuelve la coherencia (proporción de aciertos entre las que tienen resultado).
     """
+    _check_practices(context)
     ctx = dict(context or {})
     if goal:
         ctx["goal"] = goal
