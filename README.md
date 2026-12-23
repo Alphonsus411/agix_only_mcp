@@ -182,8 +182,9 @@ Claude Code): uno con el código anterior vive experiencias sin apuntar la hora.
     del resumen en vez de omitirlo en silencio; no aparta ni repara nada (eso lo hace el servidor).
   - `prompt` (UserPromptSubmit): hasta 2 [consejos](#consejos) y hasta 3 episodios, decisiones o
     entradas narrativas que comparten al menos 2 palabras clave (sin tildes) con el mensaje.
-- **`hooks/agix_stop.py`** (Stop): registra en la Qualia global los turnos que modificaron algo
-  (como mucho uno por minuto). Importa el servidor (~1,3 s), así que se instala con `"async": true`:
+- **`hooks/agix_stop.py`** (Stop): guarda las [improntas](#improntas) de la sesión y registra en la
+  Qualia global la [emoción del turno](#emoción-del-turno) (como mucho una por minuto). Para la
+  emoción importa el servidor (~1,3 s), así que se instala con `"async": true`:
   corre en segundo plano y no retrasa el fin del turno. Con `claude -p`, Claude Code corta los
   hooks en segundo plano al salir, así que el último turno puede quedar sin registrar.
 - Para activar los tres hooks: `.venv\Scripts\python hooks\install_hooks.py` (fusiona solo la
@@ -193,6 +194,43 @@ Claude Code): uno con el código anterior vive experiencias sin apuntar la hora.
   reinstalar actualiza la entrada de Stop.
 - **`skill/agix/SKILL.md`**: cuándo usar cada herramienta (consultar al empezar, verificar al razonar,
   registrar al terminar, qué no registrar). Instalación: copiar la carpeta a `~/.claude/skills/agix/`.
+
+### Emoción del turno
+
+La decide `turnos.py` con las herramientas del último turno:
+
+- Solo cuentan los errores de herramientas que modifican algo. No son fallos: rechazos,
+  interrupciones, permisos denegados, bloqueos del arnés (`<tool_use_error>` o un permiso sin
+  respuesta), pytest en rojo, ni el código 1 de `grep`, `rg`, `diff` o `test`.
+- Un fallo queda resuelto si después acierta la misma herramienta sobre lo mismo: el mismo archivo
+  o, en shell, `git`, `npm` y `pip` con el mismo subcomando (`gh`, con los dos primeros), `python`
+  con el mismo script o módulo y el resto con el mismo programa. El programa es el que de verdad se
+  ejecuta, detrás de `timeout`, `time`, `env`, `nohup`, `sudo` o entre paréntesis. Si no se sabe
+  sobre qué archivo era, no se resuelve.
+- **Límite:** en una orden encadenada la clave es la del primer programa (tras `cd`, `export` o
+  `set`): si falla `git add . && git push`, un `git push` posterior no lo resuelve.
+- Si el último `pytest` o `ci_local.py` cuya salida trae resumen acaba en rojo, no hay emoción. Un
+  script que llame a pytest por dentro no se reconoce.
+- Con algún fallo sin resolver, **miedo**; sin ellos y con algún acierto, **alegría**; si todo se
+  rechazó, ninguna. Un turno sin emoción no gasta el límite de un minuto.
+
+### Improntas
+
+`improntas.json`, en la memoria del proyecto, cuenta lo ocurrido en toda la sesión: `rechazo`,
+`permiso` (denegado por una regla), `interrupcion` y `rojo` (turno que acaba con las pruebas en
+rojo). Se agrupan por tipo, herramienta, módulo y programa, con `veces`, `primera` y `ultima`
+(fechas del transcript). `vistos` guarda los ids de los últimos 1.000 sucesos contados, para no
+sumarlos dos veces.
+
+- **Se guarda:** el nombre de la herramienta; `modulo`, que es el primer nivel de la ruta dentro
+  del proyecto (puede ser el nombre de una carpeta o de un archivo de la raíz); y `programa`, de
+  una lista cerrada (`git`, `gh`, `python`, `pytest`, `pip`, `npm`, `rm`, `del`, `otro`).
+- **No se guarda:** comandos, rutas completas, textos de mensajes ni motivos.
+- No son episodios ni decisiones: no cambian porcentajes, huellas ni consejos. Con la memoria
+  desactivada o `AGIX_STOP_HOOK=0` no se guarda nada.
+- **Límite:** tras una interrupción Claude Code no ejecuta Stop, así que el turno cortado se recoge
+  en el Stop siguiente; si la sesión acaba ahí, se pierde.
+- **Límite:** el hook no lee los transcripts de los subagentes.
 
 ## Herramientas
 
