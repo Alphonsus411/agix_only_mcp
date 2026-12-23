@@ -117,6 +117,33 @@ catálogo es cerrado: `test_primero`, `mutacion`, `reproducir_fallo`, `medir_ant
 `huellas.py` calcula las huellas emocionales que dejan las decisiones en cada meta y módulo, con las
 prácticas de la decisión que las causa. Por ahora ninguna herramienta ni hook las muestra.
 
+## Reposo de Qualia
+
+Sin experiencias, las emociones negativas (tristeza, miedo, enojo, ira, frustración, culpa,
+ansiedad, remordimiento, vergüenza, asco y desesperanza) pierden carga:
+
+- Una pausa de menos de 30 minutos no cambia nada. Desde 30 minutos cuenta todo el tiempo.
+- La vida media es de 4 horas: cada 4 horas queda la mitad.
+- El suelo es 0,05: el reposo no baja de ahí, y lo que ya esté por debajo no cambia.
+- Las demás emociones ni se tocan ni se crean.
+
+Se calcula **al volver, no en segundo plano**: no hay ningún proceso esperando. El estado, el
+autorretrato, `agix_meta_evaluate`, la predicción y el tono del hook de inicio muestran cómo estaría
+el espíritu en ese momento sin guardar nada. El reposo se guarda solo con la siguiente experiencia,
+justo antes de vivirla. El modo (euforia o desconexión) se recalcula con esa experiencia, no al
+leer. Si alguna emoción bajó, el historial de la RNN vuelve a empezar desde el estado descansado,
+para que no aprenda el reposo como si lo hubiera vivido; sus pesos y los de la plasticidad no
+cambian.
+
+Baja la carga, **no borra nada**: el diario, las huellas y las decisiones siguen igual.
+
+La hora de la última experiencia está en `qualia_reposo.json`, junto a la Qualia, con el número de
+entradas del diario. No hay reposo si falta, está dañado, la hora es futura o no tiene zona, o el
+número no coincide con el diario.
+
+**Al actualizar hay que reiniciar todos los servidores de agix** (app de escritorio y sesiones de
+Claude Code): uno con el código anterior vive experiencias sin apuntar la hora.
+
 ## Hooks y skill (uso automático)
 
 - **`hooks/agix_context.py`**: solo lee `~/.agix-mcp` (no importa agix, ~150 ms) y no imprime nada
