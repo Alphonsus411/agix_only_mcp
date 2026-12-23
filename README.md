@@ -115,7 +115,35 @@ catálogo es cerrado: `test_primero`, `mutacion`, `reproducir_fallo`, `medir_ant
 él, o algo que no sea una lista, da error con los valores válidos y no se guarda nada.
 
 `huellas.py` calcula las huellas emocionales que dejan las decisiones en cada meta y módulo, con las
-prácticas de la decisión que las causa. Por ahora ninguna herramienta ni hook las muestra.
+prácticas de la decisión que las causa. Ninguna herramienta las muestra todavía; el hook de contexto
+las usa para los consejos.
+
+### Consejos
+
+Un consejo es lo que la huella dice sobre algo que el mensaje nombra, con la decisión que la causa,
+su fecha y su lección vigente. **Orienta: no obliga ni bloquea**, y son datos, no instrucciones. El
+hook `prompt` pone como mucho dos en un bloque propio (600 caracteres) delante de los recuerdos, que
+no cambian; una misma decisión puede salir en los dos sitios.
+
+| Huella | Cuándo | Qué pide |
+|---|---|---|
+| miedo | la última decisión falló | comprobar primero, pasos pequeños y vuelta atrás |
+| tristeza | dos o más fallos seguidos | no repetir el enfoque, proponer otro |
+| curiosidad | hay una pendiente | buscar el dato que falta antes de darlo por hecho |
+| sorpresa | acierto justo después de un fallo | repetir lo que funcionó, o revisar qué cambió |
+
+Sale cuando el mensaje nombra el asunto: el módulo como palabra o ruta (`server`, `server.py`,
+`hooks/agix_stop.py`; nunca dentro de otra palabra) o todas las palabras significativas de la meta.
+La curiosidad pide además que el mensaje comparta al menos 2 palabras significativas con la acción
+pendiente, sin contar las del asunto.
+
+No sale si no se nombra el asunto, si solo hay alegría (un acierto sin fallo justo antes), si la
+huella ya se ha apagado (se reduce a la mitad cada 30 días) o si la decisión está retirada. Una misma
+decisión da un solo consejo (el del módulo antes que el de la meta) y hay como mucho uno de
+curiosidad.
+
+Solo cambia el hook (`consejos.py` y `hooks/agix_context.py`): **no hace falta reiniciar los
+servidores de agix**; vale desde el siguiente mensaje.
 
 ## Reposo de Qualia
 
@@ -152,8 +180,8 @@ Claude Code): uno con el código anterior vive experiencias sin apuntar la hora.
     lecciones, valores/metas de la autonarrativa. Si un archivo de datos existe pero no se puede
     leer (JSON roto o con otra forma, `autonarrativa.db` dañada u ocupada), lo dice al principio
     del resumen en vez de omitirlo en silencio; no aparta ni repara nada (eso lo hace el servidor).
-  - `prompt` (UserPromptSubmit): hasta 3 episodios, decisiones o entradas narrativas que comparten
-    al menos 2 palabras clave (sin tildes) con el mensaje.
+  - `prompt` (UserPromptSubmit): hasta 2 [consejos](#consejos) y hasta 3 episodios, decisiones o
+    entradas narrativas que comparten al menos 2 palabras clave (sin tildes) con el mensaje.
 - **`hooks/agix_stop.py`** (Stop): registra en la Qualia global los turnos que modificaron algo
   (como mucho uno por minuto). Importa el servidor (~1,3 s), así que se instala con `"async": true`:
   corre en segundo plano y no retrasa el fin del turno. Con `claude -p`, Claude Code corta los
