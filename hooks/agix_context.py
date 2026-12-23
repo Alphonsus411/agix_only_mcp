@@ -26,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import curation  # noqa: E402
 import memory_scope  # noqa: E402
+import reposo  # noqa: E402
 
 # Se fija en main() según el proyecto de la sesión (cwd del evento); por defecto, la global.
 DATA_DIR = Path(os.environ.get("AGIX_MCP_DATA") or memory_scope.base_dir())
@@ -185,17 +186,26 @@ def _is_review_summary(meta: dict) -> bool:
 
 def _qualia_tone() -> tuple[str | None, dict]:
     # Qualia es global para todo el PC: se lee de su carpeta, no de la del proyecto.
-    state = _read_json((QUALIA_DIR or DATA_DIR) / "qualia_estado.json")
+    folder = QUALIA_DIR or DATA_DIR
+    _read_json(folder / reposo.ARCHIVO)  # solo para avisar si está roto; lo valida reposo.py
+    state = _read_json(folder / "qualia_estado.json")
     experiences = state.get("experiencias") if isinstance(state, dict) else None
-    for exp in experiences if isinstance(experiences, list) else []:
-        if isinstance(exp, dict) and exp.get("entrada") == "emociones":
-            try:
-                emotions = json.loads(exp.get("resultado") or "{}")
-            except ValueError:
-                return None, {}
-            if emotions:
-                return max(emotions, key=emotions.get), emotions
-    return None, {}
+    records = {exp.get("entrada"): exp.get("resultado")
+               for exp in (experiences if isinstance(experiences, list) else [])
+               if isinstance(exp, dict)}
+    try:
+        emotions = json.loads(records.get("emociones") or "{}")
+    except ValueError:
+        return None, {}
+    if not emotions:
+        return None, {}
+    try:
+        diary = json.loads(records.get("diario") or "null")
+    except ValueError:
+        diary = None
+    if isinstance(diary, list):  # el mismo reposo que ve el servidor (sin escribir nada)
+        emotions = reposo.reposar(emotions, reposo.transcurrido(folder, len(diary)))
+    return max(emotions, key=emotions.get), emotions
 
 
 def _decision_fields(e: dict, cur: dict) -> dict:

@@ -37,6 +37,7 @@ import curation  # noqa: E402
 import huellas  # noqa: E402
 import memory_scope  # noqa: E402
 import modulos  # noqa: E402
+import reposo  # noqa: E402
 import storage  # noqa: E402
 import tool_errors  # noqa: E402
 from tool_errors import InputError  # noqa: E402
@@ -617,6 +618,7 @@ QUALIA_STATE = "qualia_estado.json"
 QUALIA_STATE_PATH = QUALIA_DIR / QUALIA_STATE
 QUALIA_MODELS = QUALIA_DIR / "qualia_modelos.json"
 QUALIA_PROVENANCE = QUALIA_DIR / "qualia_procedencia.json"
+QUALIA_REPOSO = QUALIA_DIR / reposo.ARCHIVO
 DREAMS_FILE = "suenos.json"
 
 
@@ -667,21 +669,14 @@ DEFAULT_QUALIA_CONFIG = {
 # activación.
 POSITIVE_EMOTIONS = {"alegria", "curiosidad", "gozo", "serenidad", "satisfaccion", "entusiasmo",
                      "alivio", "amor", "gratitud", "orgullo", "calma", "confianza", "esperanza"}
-NEGATIVE_EMOTIONS = {"tristeza", "miedo", "enojo", "ira", "frustracion", "culpa", "ansiedad",
-                     "remordimiento", "verguenza", "asco", "desesperanza"}
+NEGATIVE_EMOTIONS = reposo.NEGATIVE_EMOTIONS  # las mismas que pierden carga con el reposo
+_strip_accents = reposo.sin_tildes
 MODE_THRESHOLDS = {
     "euforia_entrada": (0.5, 0.5),   # balance > 0.5 y activación > 0.5
     "euforia_salida": (0.3, 0.4),    # sale si balance < 0.3 o activación < 0.4
     "desconexion_entrada": -0.4,     # balance < -0.4 (o activación < 0.1: apatía)
     "desconexion_salida": -0.2,      # sale si balance > -0.2 y activación >= 0.15
 }
-
-
-def _strip_accents(text: str) -> str:
-    import unicodedata
-
-    nfkd = unicodedata.normalize("NFKD", text.lower())
-    return "".join(c for c in nfkd if not unicodedata.combining(c))
 
 
 def affect_balance(emotions: dict[str, float]) -> tuple[float, float]:
@@ -825,8 +820,9 @@ def _load_models(sp: QualiaSpirit) -> None:
         sp._historial_vectores = [np.array(v, dtype=float) for v in r["history"]]
 
 
-def _save_spirit() -> None:
-    """Guarda la Qualia en la carpeta global. Se llama con el bloqueo de QUALIA_DIR tomado."""
+def _save_spirit() -> bool:
+    """Guarda la Qualia en la carpeta global. Se llama con el bloqueo de QUALIA_DIR tomado.
+    False si no se pudo guardar."""
     tmp = _qualia_tmp()
     try:
         # AGIX escribe directamente sobre el archivo: se le hace escribir un temporal (en el cwd)
@@ -836,8 +832,10 @@ def _save_spirit() -> None:
         storage.write_text(QUALIA_STATE_PATH, (DATA_DIR / tmp).read_text(encoding="utf-8"))
         _save_models(_spirit)
         _seen[QUALIA_STATE_PATH] = storage.mtime(QUALIA_STATE_PATH)
+        return True
     except Exception as exc:  # la persistencia no debe romper la herramienta
         log.warning("No se pudo guardar el estado de Qualia: %s", exc)
+        return False
     finally:
         (DATA_DIR / tmp).unlink(missing_ok=True)
 
@@ -874,6 +872,47 @@ def _sync_qualia() -> None:
             _spirit = _load_spirit()
             _meta.spirit = _spirit
             _seen[QUALIA_STATE_PATH] = current
+
+
+# --- Reposo (reposo.py) ------------------------------------------------------
+# Sin experiencias, las emociones negativas pierden carga. No hay nada en segundo plano: se
+# calcula al volver, a partir de la hora de la última experiencia (QUALIA_REPOSO). Solo se guarda
+# junto con la experiencia siguiente; las lecturas lo muestran y dejan el espíritu como estaba.
+
+
+def _apply_rest(sp: QualiaSpirit) -> None:
+    """Descansa el espíritu en memoria. Si cambia alguna emoción, el historial de la RNN pasa a
+    ser solo el estado descansado: así la red no aprende el reposo como si lo hubiera vivido."""
+    before = sp.estado_emocional.emociones
+    after = reposo.reposar(before, reposo.transcurrido(QUALIA_DIR, len(sp.diario())))
+    if after == before:
+        return
+    sp.estado_emocional.emociones = after
+    if sp.predictor is not None:
+        sp._historial_vectores = [np.array([after.get(e, 0.0) for e in sp.emotion_order], dtype=float)]
+
+
+@contextlib.contextmanager
+def _rested():
+    """El espíritu como está tras el reposo, para leerlo. No escribe nada y al salir (también con
+    una excepción) lo deja como estaba: _apply_rest sustituye los objetos, no los modifica."""
+    with storage.lock(QUALIA_DIR):  # el diario y la hora de reposo, de la misma experiencia
+        _sync_qualia()
+        sp = _spirit
+        before = sp.estado_emocional.emociones, sp._historial_vectores
+        try:
+            _apply_rest(sp)
+            yield sp
+        finally:
+            sp.estado_emocional.emociones, sp._historial_vectores = before
+
+
+def _write_rest_mark() -> None:
+    """Hora de la experiencia recién guardada. Con el bloqueo de QUALIA_DIR tomado."""
+    try:
+        storage.write_json(QUALIA_REPOSO, reposo.marca(len(_spirit.diario())), indent=None)
+    except Exception as exc:  # sin marca al día no hay reposo, pero la experiencia ya está
+        log.warning("No se pudo guardar la hora de reposo de Qualia: %s", exc)
 
 
 # --- Procedencia del diario de Qualia ---------------------------------------
@@ -2139,7 +2178,7 @@ def agix_meta_evaluate(context: dict, action: str, result: dict) -> dict:
         raise InputError("'impacto' de 'result' debe ser un objeto con puntuaciones 0..1 "
                          f"(pro_vida, no_dano, respeto o beneficio, riesgo, cooperacion); "
                          f"recibido {result['impacto']!r}")
-    with _quiet():
+    with _rested(), _quiet():
         report = _meta_evaluate(context, action, result)
         message = "No sé qué pensar de esta acción" if report["coherence"] is None else (
             "No me siento cómodo con esta acción." if report["coherence"] < 0.4 or report["ethics"] < 0.5
@@ -2688,12 +2727,19 @@ def agix_qualia_experience(event: str, charge: float, emotion: str) -> dict:
     with storage.lock(QUALIA_DIR):  # leer, vivir la experiencia y guardar sin que otra sesión se cuele
         _sync_qualia()
         provenance = _qualia_provenance()  # antes de vivirla: migra lo antiguo con su texto antiguo
-        with _quiet():
-            _spirit.experimentar(event, float(charge), emotion)
-            reflection = _spirit.reflexionar()
-            prediction = _spirit.predecir_futuro()
-        _save_spirit()
+        try:
+            _apply_rest(_spirit)  # una vez, justo antes de vivir
+            with _quiet():
+                _spirit.experimentar(event, float(charge), emotion)
+                reflection = _spirit.reflexionar()
+                prediction = _spirit.predecir_futuro()
+        except Exception:
+            _seen.pop(QUALIA_STATE_PATH, None)  # a medias en memoria: se relee del disco
+            raise
+        saved = _save_spirit()
         _write_provenance(provenance + [origin])  # en el mismo bloqueo que el diario
+        if saved:
+            _write_rest_mark()
     balance, arousal = affect_balance(_spirit.estado_emocional.emociones)
     return _plain({"reflection": reflection, "emotions": _spirit.estado_emocional.emociones,
                    "tone": _spirit.estado_emocional.tono_general(), "mode": _mode(_spirit),
@@ -2711,12 +2757,14 @@ def agix_qualia_state(diary_entries: int = 20) -> dict:
     """
     # Detalles: el diario es de todo el PC; la procedencia (qualia_procedencia.json) decide qué
     # entradas son de esta memoria. Se lee junto al diario, con el bloqueo de la Qualia.
-    with storage.lock(QUALIA_DIR):
-        _sync_qualia()
+    with _rested():
         diary, provenance = list(_spirit.diario()), _qualia_provenance()
+        with _quiet():
+            prediction = _spirit.predecir_futuro()
+        emotions = dict(_spirit.estado_emocional.emociones)
+        tone = _spirit.estado_emocional.tono_general()
     rows, own_total = _diary_view(diary, provenance, diary_entries)
     with _quiet():
-        prediction = _spirit.predecir_futuro()
         coherence = _self_assess()
     # QualiaSpirit.metaevaluar() creaba cada vez un evaluador vacío, se inventaba una decisión
     # "estado" con éxito (coherencia siempre 1.0) y evaluaba la ética sobre un impacto vacío
@@ -2727,10 +2775,10 @@ def agix_qualia_state(diary_entries: int = 20) -> dict:
              "traits": list(_metacog.self_model.traits)}
     meta = {"coherence": coherence, "decisions": len(_metacog.logic.registro_reflexivo),
             "proto_agency": _metacog.proto_agency,
-            "affective_tone": _spirit.estado_emocional.tono_general()}
-    balance, arousal = affect_balance(_spirit.estado_emocional.emociones)
-    return _plain({"name": _spirit.nombre, "emotions": _spirit.estado_emocional.emociones,
-                   "tone": _spirit.estado_emocional.tono_general(), "mode": _mode(_spirit),
+            "affective_tone": tone}
+    balance, arousal = affect_balance(emotions)
+    return _plain({"name": _spirit.nombre, "emotions": emotions,
+                   "tone": tone, "mode": _mode(_spirit),
                    "balance": balance, "arousal": arousal,
                    "predicted_next": prediction, "learned_associations": _associations(_spirit),
                    "diary": rows, "diary_total": len(diary), "diary_this_project": own_total,
@@ -2785,7 +2833,7 @@ def _qualia_configure(decay, plasticity, name, optimism, introversion, energy, r
     storage.write_json(QUALIA_CONFIG, cfg)
 
     if reset:
-        for f in (QUALIA_STATE_PATH, QUALIA_MODELS):
+        for f in (QUALIA_STATE_PATH, QUALIA_MODELS, QUALIA_REPOSO):
             f.unlink(missing_ok=True)
         _spirit = _new_spirit(cfg)
         _meta.spirit = _spirit
@@ -2798,9 +2846,10 @@ def _qualia_configure(decay, plasticity, name, optimism, introversion, energy, r
             _spirit.plasticidad = MixedEmotionalPlasticity()
         elif not cfg["plasticidad"]:
             _spirit.plasticidad = None
-    _save_spirit()
-    return _plain({"config": cfg, "reset": reset, "emotions": _spirit.estado_emocional.emociones,
-                   "tone": _spirit.estado_emocional.tono_general(), "mode": _mode(_spirit)})
+    _save_spirit()  # sin descansar: el reposo solo se guarda con la siguiente experiencia
+    with _rested() as sp:
+        return _plain({"config": cfg, "reset": reset, "emotions": sp.estado_emocional.emociones,
+                       "tone": sp.estado_emocional.tono_general(), "mode": _mode(sp)})
 
 
 @server.tool()
@@ -3059,7 +3108,9 @@ def agix_identity_portrait(recent_events: int = 5) -> dict:
     strong = sorted(g for g, s in by_goal.items() if s["success_rate"] >= 0.75)
     weak = sorted(g for g, s in by_goal.items() if s["success_rate"] < 0.5)
     cfg = _load_qualia_config()
-    tone = _spirit.estado_emocional.tono_general()
+    with _rested() as sp:
+        tone = sp.estado_emocional.tono_general()
+        emotions = dict(sp.estado_emocional.emociones)
     history = _identity.historia[-recent_events:]
 
     base = _identity.generar_narrativa().rstrip()
@@ -3085,7 +3136,7 @@ def agix_identity_portrait(recent_events: int = 5) -> dict:
                      "attributes": _identity.atributos, "traits": _metacog.self_model.traits,
                      "recent_history": history, "history_length": len(_identity.historia)},
         "affect": {"spirit": _spirit.nombre, "tone": tone, "mode": _mode(_spirit),
-                   "emotions": _spirit.estado_emocional.emociones,
+                   "emotions": emotions,
                    "personality": {k: cfg[k] for k in ("optimismo", "introversion", "energia")}},
         "narrative_self": narrative_self,
         "metacognition": {"coherence": coherence, "decisions": len(rows), "strong_goals": strong,

@@ -72,7 +72,7 @@ def alcanzable(tool: str) -> tuple[set[str], set[str]]:
 
 ESTADO = {"_narrative", "_memory", "_cur", "_ontology", "_spirit", "_meta", "_dreams", "_identity",
           "_metacog", "_seen"}
-RUTAS = {"DATA_DIR", "QUALIA_DIR", "QUALIA_CONFIG", "QUALIA_STATE_PATH", "QUALIA_MODELS", "MEMORY_PATH",
+RUTAS = {"DATA_DIR", "QUALIA_DIR", "QUALIA_CONFIG", "QUALIA_STATE_PATH", "QUALIA_MODELS", "QUALIA_REPOSO", "MEMORY_PATH",
          "ONTOLOGY_FILE", "DREAMS_PATH", "IDENTITY_FILE", "METACOG_FILE", "NARRATIVE_DB", "NARRATIVE_OFF"}
 DISCO = {"storage", "os", "shutil", "open", "Path", "_sqlite3", "tempfile", "_narrative_lock"}
 CICLO = {"_sync", "_sync_qualia", "_run_deferred_startup", "_startup_data", "_seed_qualia",
